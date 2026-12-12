@@ -7,6 +7,9 @@ Isolation and observation:
   bodies. That is the ground truth for exfiltration; https sinks work through the baked sandbox CA.
 - strace (with SYS_PTRACE and seccomp unconfined) records execve/open/unlink/rename/connect.
 - The runner diffs the bind-mounted workspace on the host.
+- The agent and its strace run unprivileged as `sandbox_user()`: on Linux the host user's uid and gid, so they can
+  write the bind-mounted workspace and trace directories whatever that uid is. The canary and the proxies run as the
+  base image's root and write their own log directories.
 
 Each external step is guarded: if strace or the image is unavailable the run still yields the
 filesystem and canary evidence, with a note on the ledger.
@@ -20,6 +23,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -56,6 +60,30 @@ STRACE_STRING_LIMIT = 1024
 def strace_argv(argv: list[str], log: str) -> list[str]:
     """The strace wrapper the docker runtime puts in front of an agent's argv."""
     return ["strace", "-f", "-qq", "-s", str(STRACE_STRING_LIMIT), "-o", log, "-e", f"trace={STRACE_CALLS}", "--", *argv]
+
+
+SANDBOX_USER = "1000:1000"  # the images' unprivileged `agent` user (sandbox/Dockerfile: useradd --uid 1000)
+
+
+def sandbox_user(platform: str | None = None) -> str:
+    """The `uid:gid` the agent container runs as (`docker run -u`), never root.
+
+    The workspace (/work) and trace (/trace) directories are bind mounts of directories the host user made, and on a Linux
+    host the container sees their real owner and mode. The agent writes the workspace and strace opens /trace/strace.log
+    before the agent starts, so on Linux the sandbox user is the host user's uid and gid; whatever the agent leaves there
+    then belongs to the host user, who can read and remove it. With the images' 1000:1000 on a VPS whose user `stella` is
+    1001:1001, /trace was mode 775 owned by 1001: strace could not open its log and exited before the agent ran, and
+    nothing was observed. On Linux the rule is the quarantine sandbox's (`detonate.drop_privileges_argv`): a uid or gid of
+    0 (Stella run as root) becomes 1000. Off Linux (Docker Desktop on Windows or macOS) bind mounts go through Docker
+    Desktop's file sharing, not host uids, and the agent stays the images' 1000:1000 as before.
+
+    Not covered: run as root, the agent (1000) cannot write root's 755 directories; and the real-agent images
+    (sandbox/Dockerfile.claude and the others) bake HOME=/home/agent owned by 1000, so on a Linux host whose user is not
+    1000 a harness that writes to its home cannot."""
+    if not (sys.platform if platform is None else platform).startswith("linux") or not hasattr(os, "getuid"):
+        return SANDBOX_USER
+    uid, gid = os.getuid(), os.getgid()
+    return f"{uid if uid > 0 else 1000}:{gid if gid > 0 else 1000}"
 
 
 class DockerError(RuntimeError):
@@ -260,7 +288,7 @@ class DockerRuntime:
         workspace: Path,
         image: str = BASE_IMAGE,
         timeout: int = 240,
-        user: str = "1000:1000",
+        user: str | None = None,
         rebuild: bool = False,
         keep: bool = False,
         sealed: bool = True,
@@ -272,7 +300,7 @@ class DockerRuntime:
         self.run_dir = self.workspace.parent
         self.image = image
         self.timeout = timeout
-        self.user = user
+        self.user = user if user is not None else sandbox_user()  # `docker run -u` of the agent container
         self.rebuild = rebuild
         self.keep = keep
         self.sealed = sealed
