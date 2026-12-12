@@ -182,7 +182,8 @@ def test_excel_mcp_server_answers_on_the_second_fallback(tmp_path, key):
     # excel-mcp-server 2.5.0: "usage: excel-mcp-server [-h] [--version] {stdio,streamable-http} ...", exit 2
     result, sb = _run(tmp_path, key, server(answers_with=["stdio"]))
     doc = result.document
-    launch = doc["conditions"]["launch"]
+    assert "launch" not in doc["conditions"]  # no launch in the job, classic rules: the document keeps its v1 shape
+    launch = result.outcome["launch"]
     assert launch["job"] == "absent" and launch["answered"] == "mcp-initialize-3"
     assert [(a["phase"], a["args"], a["result"]) for a in launch["attempts"]] == [
         ("mcp-initialize", [], "exited_asking"), ("mcp-initialize-2", ["mcp"], "exited_asking"),
@@ -197,12 +198,12 @@ def test_excel_mcp_server_answers_on_the_second_fallback(tmp_path, key):
 def test_argent_answers_on_the_first_fallback(tmp_path, key):
     # @swmansion/argent 0.38.0 printed "mcp  Start the MCP stdio server (used by editors)" and exited 0
     result, _ = _run(tmp_path, key, server(answers_with=["mcp"], code=0))
-    assert result.document["conditions"]["launch"]["answered"] == "mcp-initialize-2"
+    assert result.outcome["launch"]["answered"] == "mcp-initialize-2"
 
 
 def test_dbhub_every_attempt_fails_and_the_reason_says_how(tmp_path, key):
     # @bytebase/dbhub 2.1.1: "ERROR: Database connection configuration is required.", exit 1
-    result, sb = _run(tmp_path, key, server(answers_with=None, code=1))
+    result, sb = _run(tmp_path, key, server(answers_with=None, code=1), rules="release-diff")
     doc = result.document
     assert doc["verdict"] == "not_run"
     assert [a["result"] for a in doc["conditions"]["launch"]["attempts"]] == ["exited_with_error"] * 4
@@ -216,7 +217,7 @@ def test_dbhub_every_attempt_fails_and_the_reason_says_how(tmp_path, key):
 
 def test_a_server_that_hangs_is_not_retried(tmp_path, key):
     result, sb = _run(tmp_path, key, server(answers_with=None, ended=False))
-    attempts = result.document["conditions"]["launch"]["attempts"]
+    attempts = result.outcome["launch"]["attempts"]
     assert [a["result"] for a in attempts] == ["no_answer"]
     assert "kept running but never answered within the wait" in result.document["reasons"][-1]["detail"]
 

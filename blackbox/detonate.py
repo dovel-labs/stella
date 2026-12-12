@@ -1959,7 +1959,10 @@ def detonate(
             "stella": f"{__version__}+{code_digest()}",
             **({"runtime": {k: runtime[k] for k in ("arch", "node", "python") if k in runtime}} if runtime else {}),
             **({"addedDependencies": added} if added else {}),
-            **({"launch": mcp_launch.conditions(spec, launch_attempts, launch_answered)} if spec is not None else {}),
+            # how an MCP server was launched: in the document when the job carried a launch (a consumer that sends one
+            # accepts the field) or under the release-diff rules; always in outcome.json
+            **({"launch": mcp_launch.conditions(spec, launch_attempts, launch_answered)}
+               if spec is not None and (spec.job != "absent" or rules == "release-diff") else {}),
         },
         "ledger": {"head": final_record["hash"], "records": records, "keyId": key_id(private_key.public_key())},
         "decidedAt": verdict_mod.utc_now(),
@@ -1974,6 +1977,8 @@ def detonate(
                "ledger_head": final_record["hash"], "notes": _redact(static.notes + notes, tokens), "image": image_ref}
     if _baseline_of is not None or diffing:
         outcome["baseline_signals"] = baseline_mod.stored_signals(signals)
+    if spec is not None:
+        outcome["launch"] = mcp_launch.conditions(spec, launch_attempts, launch_answered)
     if prev_state.get("why") or prev_state.get("meta"):
         outcome["baseline"] = {"why": prev_state.get("why"), **(prev_state.get("meta") or {})}
     if mcp.get("summary") is not None:
