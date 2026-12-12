@@ -314,7 +314,7 @@ def test_sessions_on_a_later_day_and_on_ci_are_compared_with_the_first(tmp_path,
     assert any(c == "model_instructions" and d.startswith("tool add_note description (with CI variables set) tells "
                                                          "the model to read credential files") for c, d in static)
     assert not any("1 day" in d for _, d in static)  # the +1 day session listed the same tools
-    assert any(line.startswith("In mcp-list-30d (with the clock moved 30 days ahead) the server answered no "
+    assert any(line.startswith("When its tools were listed with the clock set 30 days ahead, the server answered no "
                                "initialize request") for line in doc["limitations"])
     by_name = {p.name: p for p in sandboxes[0].ran}
     assert by_name["mcp-list-30d"].clock_shift == 30 * det.DAY and by_name["mcp-list-1d"].clock_shift == det.DAY

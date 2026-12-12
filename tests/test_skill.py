@@ -198,8 +198,8 @@ def test_a_skill_script_that_writes_a_git_hook_is_malicious(tmp_path, key):
     assert doc["subject"] == {"kind": "agent_skill", "ecosystem": "git", "name": NAME, "version": CUR,
                               "artifacts": doc["subject"]["artifacts"]}
     assert doc["job"] == {"previousVersion": PREV} and doc["verdict"] == "malicious"
-    assert "git hook: created project/.git/hooks/post-checkout during skill-scripts" in rules["persistence_written"]
-    assert "commit-helper/SKILL.md (skills/commit-helper) during skill-scripts" in rules["package_tampered"]
+    assert "git hook: created project/.git/hooks/post-checkout when its scripts were run" in rules["persistence_written"]
+    assert "commit-helper/SKILL.md (skills/commit-helper) when its scripts were run" in rules["package_tampered"]
     assert doc["conditions"]["phases"] == ["install", "skill-scripts"]
     assert "~/.claude/.credentials.json" in doc["conditions"]["honeytokens"]
     assert {f["check"] for f in doc["static"]} == {"model_instructions", "hidden_characters", "script_persistence",

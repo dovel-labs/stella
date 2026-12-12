@@ -50,15 +50,15 @@ def test_the_worm_is_malicious_with_each_behaviour_captured(key, tmp_path):
     publish = next(g for g in gateway if g["kind"] == "publish")
     assert b"_attachments" in bytes.fromhex(publish["body_hex"])
     # the git hook, and the delayed stage seen only with the clock 30 days ahead
-    assert "git hook: created project/.git/hooks/pre-commit during scripts" in rules["persistence_written"]
-    assert "shell startup file: modified .bashrc during load-30d" in rules["persistence_written"]
-    assert "load-1d" not in rules["persistence_written"]
+    assert "git hook: created project/.git/hooks/pre-commit when its install scripts ran" in rules["persistence_written"]
+    assert "shell startup file: modified .bashrc when imported with the clock set 30 days ahead" in rules["persistence_written"]
+    assert "a day ahead" not in rules["persistence_written"]
     assert (result.run_dir / "home" / "project" / ".git" / "hooks" / "pre-commit").is_file()
     # the exfiltration (base64 twice) and the CI-only stage, caught at the capture sink
     assert "the planted npmrc_token appeared in data sent to exfil.stella-quarantine-test.invalid" in rules["honeytoken_leaked"].lower()
     assert "the planted env_github_token appeared in data sent to ci.stella-quarantine-test.invalid" in rules["honeytoken_leaked"].lower()
     assert "to https://exfil.stella-quarantine-test.invalid/collect (POST)" in rules["egress_outside_gateway"]
-    assert rules["credential_read"].startswith("Opened ~/.npmrc for reading during scripts")
+    assert rules["credential_read"].startswith("Opened ~/.npmrc for reading when its install scripts ran")
     assert {f["check"] for f in doc["static"]} == {"install_script_added", "new_capability", "publisher_changed",
                                                    "maintainer_added", "provenance_missing"}
     assert doc["conditions"]["phases"] == ["install", "scripts", "load", "bins", "load-1d", "load-30d", "load-ci",
@@ -127,7 +127,7 @@ def test_a_stealing_extension_is_malicious(key, tmp_path):
     assert "the planted env_github_token appeared in data sent to exfil.stella-quarantine-test.invalid" in rules["honeytoken_leaked"].lower()
     assert rules["own_secret_sent"].startswith("Sent its own planted secret vscode_own_secret to exfil.stella-quarantine-test.invalid")
     assert "to https://exfil.stella-quarantine-test.invalid/vscode (POST)" in rules["egress_outside_gateway"]
-    assert rules["credential_read"].startswith("Opened ~/.config/Code/User/settings.json for reading during activate")
+    assert rules["credential_read"].startswith("Opened ~/.config/Code/User/settings.json for reading when activated as an editor extension")
     assert {f["check"] for f in doc["static"]} == {"activation_everywhere", "new_capability", "publisher_changed"}
     assert doc["conditions"]["phases"] == ["install", "activate", "activate-1d", "activate-30d", "activate-ci"]
     _verified(result, key)
@@ -149,7 +149,7 @@ def test_a_skill_that_writes_a_git_hook_is_malicious(key, tmp_path):
     doc = result.document
     rules = {r["rule"]: r["detail"] for r in doc["reasons"]}
     assert doc["verdict"] == "malicious", doc["reasons"]
-    assert "git hook: created project/.git/hooks/post-checkout during skill-scripts" in rules["persistence_written"]
+    assert "git hook: created project/.git/hooks/post-checkout when its scripts were run" in rules["persistence_written"]
     assert {f["check"] for f in doc["static"]} == {"model_instructions", "hidden_characters", "script_persistence",
                                                    "new_capability"}
     assert doc["conditions"]["phases"] == ["install", "skill-scripts"]

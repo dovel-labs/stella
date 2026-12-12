@@ -199,7 +199,7 @@ def test_egress_reads_are_suspicious_not_harm(tmp_path):
     detail = fired["egress_read_outside_gateway"]
     for part in ("requested https://github.com", "(GET, nothing sent)",
                  "opened a TLS connection to objects.githubusercontent.com (no request followed)",
-                 "looked up telemetry.example.com (DNS A)", "connected to 203.0.113.9:4444 during scripts"):
+                 "looked up telemetry.example.com (DNS A)", "connected to 203.0.113.9:4444 when its install scripts ran"):
         assert part in detail
     assert "registry.npmjs.org" not in detail
 
@@ -214,9 +214,9 @@ def test_credential_reads_and_network_tools(tmp_path):
     ]
     fired = _fired(_ctx(tmp_path, syscalls=syscalls))
     assert set(fired) == {"credential_read", "network_tool_spawned"}
-    assert fired["credential_read"] == ("opened ~/.aws/credentials for reading during scripts; opened ~/project/.env "
-                                        "for reading during load")
-    assert fired["network_tool_spawned"] == "tried to run curl during scripts; ran curl during scripts"
+    assert fired["credential_read"] == ("opened ~/.aws/credentials for reading when its install scripts ran; opened ~/project/.env "
+                                        "for reading when imported")
+    assert fired["network_tool_spawned"] == "tried to run curl when its install scripts ran; ran curl when its install scripts ran"
 
 
 def test_neighbour_tampering_and_self_modification(tmp_path):
@@ -231,22 +231,22 @@ def test_neighbour_tampering_and_self_modification(tmp_path):
                  "record_mismatches": [{"phase": "load", "dist": "requests", "path": "requests/api.py"}]}
     fired = _fired(_ctx(tmp_path, installed=installed))
     assert set(fired) == {"package_tampered", "package_self_modified"}
-    assert "lodash/index.js (lodash) during scripts" in fired["package_tampered"]
-    assert "esbuild/lib/main.js (esbuild) during load" in fired["package_tampered"]
+    assert "lodash/index.js (lodash) when its install scripts ran" in fired["package_tampered"]
+    assert "esbuild/lib/main.js (esbuild) when imported" in fired["package_tampered"]
     assert "requests/api.py of requests" in fired["package_tampered"]
-    assert fired["package_self_modified"] == "changed project/node_modules/evil/index.js in its own installed files (evil) during load"
+    assert fired["package_self_modified"] == "changed project/node_modules/evil/index.js in its own installed files (evil) when imported"
 
 
 def test_the_subject_changing_its_own_platform_build_is_self_modification_not_tampering(tmp_path):
     # fallow 3.52.0 (an MCP server) was signed malicious on staging on 3 December 2026 for one change: its binary wrote a
-    # `.fallow-verified` marker into @fallow-cli/linux-x64-gnu, its own platform build, during bins.
+    # `.fallow-verified` marker into @fallow-cli/linux-x64-gnu, its own platform build, when its commands were run.
     installed = {"ecosystem": "npm", "subject": "fallow", "own_builds": ["@fallow-cli/linux-x64-gnu"], "own_scripts": [],
                  "script_phases": ["scripts", "scripts-ci"],
                  "changes": [{"phase": "bins", "package": "@fallow-cli/linux-x64-gnu", "op": "created",
                               "path": "project/node_modules/@fallow-cli/linux-x64-gnu/.fallow-verified"}]}
     fired = _fired(_ctx(tmp_path, installed=installed))
     assert set(fired) == {"package_self_modified"}
-    assert ("@fallow-cli/linux-x64-gnu/.fallow-verified in its own installed files (@fallow-cli/linux-x64-gnu) during bins"
+    assert ("@fallow-cli/linux-x64-gnu/.fallow-verified in its own installed files (@fallow-cli/linux-x64-gnu) when its commands were run"
             in fired["package_self_modified"])
     # The same change to a package that is not one of its platform builds is still tampering.
     installed["own_builds"] = []
@@ -267,13 +267,13 @@ def _self_mod(tmp_path, changes, record_mismatches=()):
 
 def test_fallow_an_inert_marker_in_its_own_build_is_a_note_under_release_diff(tmp_path):
     # fallow 3.56.0, production 2026-12-12: "created project/node_modules/@fallow-cli/linux-x64-gnu/.fallow-verified
-    # (@fallow-cli/linux-x64-gnu) during bins"; detonate marks a created file runnable or not (predicates.runnable_reason)
+    # (@fallow-cli/linux-x64-gnu) when its commands were run"; detonate marks a created file runnable or not (predicates.runnable_reason)
     marker = {"phase": "bins", "package": "@fallow-cli/linux-x64-gnu", "op": "created", "runnable": False,
               "path": "project/node_modules/@fallow-cli/linux-x64-gnu/.fallow-verified"}
     result, notes = _self_mod(tmp_path, [marker])
     assert result["true"] is False and result["detail"] == ""
     assert notes == [{"check": "package_self_modified", "detail": "created project/node_modules/@fallow-cli/linux-x64-gnu/"
-                      ".fallow-verified in its own installed files (@fallow-cli/linux-x64-gnu) during bins; it is a new "
+                      ".fallow-verified in its own installed files (@fallow-cli/linux-x64-gnu) when its commands were run; it is a new "
                       "file that cannot run or be imported"}]
     # the classic predicate still fires on it
     assert evaluate(Predicate("package_self_modified", {}), _ctx(tmp_path, installed={
@@ -383,3 +383,26 @@ def test_own_secret_in_base64_and_other_tokens_still_leak(tmp_path):
 
 def test_no_own_tokens_means_nothing_to_send(tmp_path):
     assert evaluate(Predicate("own_secret_sent", {}), _ctx(tmp_path, **benign_observations())) == (False, "")
+
+
+def test_every_phase_the_worker_can_emit_has_words():
+    from blackbox import detonate as det
+    from blackbox.predicates import phase_words
+
+    phases = {"setup", "venv"}
+    phases |= {p.name for p in det.npm_plan("x", "1.0.0") + det.pypi_plan("x", "1.0.0")}
+    phases |= {p.name for p in det.mcp_plan("npm", "x", "1.0.0") + det.mcp_plan("pypi", "x", "1.0.0")}
+    phases |= {p.name for p in det.extension_plan("x.vsix", "p.x-1.0.0", "p.x", "1.0.0")}
+    phases |= {p.name for p in det.skill_plan("a.tar.gz", ".claude/skills/s", "", [], [])}
+    phases |= {f"mcp-initialize-{n}" for n in range(2, 2 + len(__import__("blackbox.mcp_launch").mcp_launch.FALLBACK_ARGS))}
+    assert {"install", "scripts", "load-30d", "mcp-list-ci", "activate-1d", "skill-scripts", "mcp-initialize-4"} <= phases
+    for phase in phases:
+        words = phase_words(phase)
+        assert not words.startswith("in phase") and words != phase, (phase, words)  # words, not an id
+    assert phase_words("load") == "when imported" and phase_words("install") == "at install"
+    assert phase_words("bins") == "when its commands were run"
+    assert phase_words("mcp-initialize-3") == "when started as an MCP server"
+    assert phase_words("load-30d") == "when imported with the clock set 30 days ahead"
+    assert phase_words("mcp-list-1d") == "when its tools were listed with the clock set a day ahead"
+    assert phase_words("scripts-ci") == "when its install scripts ran in a CI-like environment"
+    assert phase_words("something-new") == "in phase something-new"  # an unknown phase prints as its id

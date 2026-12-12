@@ -51,6 +51,38 @@ class EvalContext:
     own_tokens: tuple[str, ...] = ()
 
 
+# Phase ids in the words a verdict's sentences use (reasons, standing signals, notes, limitations). The ids themselves
+# stay in signatures, the ledger and `conditions.phases`; a customer reads what the phase did.
+PHASE_WORDS = {
+    "setup": "while the project was prepared",
+    "venv": "while the project's virtual environment was made",
+    "install": "at install",
+    "scripts": "when its install scripts ran",
+    "load": "when imported",
+    "bins": "when its commands were run",
+    "mcp-initialize": "when started as an MCP server",
+    "mcp-list": "when its tools were listed",
+    "activate": "when activated as an editor extension",
+    "skill-scripts": "when its scripts were run",
+}
+PHASE_VARIANTS = {"1d": "with the clock set a day ahead", "30d": "with the clock set 30 days ahead",
+                  "ci": "in a CI-like environment"}
+
+
+def phase_words(phase: Any) -> str:
+    """A phase id as words: `load-30d` is "when imported with the clock set 30 days ahead", `mcp-initialize-3` (a
+    fallback launch attempt) "when started as an MCP server". An unknown phase prints as its id."""
+    pid = str(phase or "")
+    if re.fullmatch(r"mcp-initialize-\d{1,2}", pid):
+        return PHASE_WORDS["mcp-initialize"]
+    if pid in PHASE_WORDS:
+        return PHASE_WORDS[pid]
+    base, _, variant = pid.rpartition("-")
+    if base in PHASE_WORDS and variant in PHASE_VARIANTS:
+        return f"{PHASE_WORDS[base]} {PHASE_VARIANTS[variant]}"
+    return f"in phase {esc(pid, 40)}" if pid else "in an unnamed phase"
+
+
 def esc(text: Any, limit: int = 120) -> str:
     """Untrusted text made safe to quote in a verdict: only [A-Za-z0-9._/@+=:,~%-] survive, the rest
     becomes '?', and it is cut to `limit` characters."""
@@ -370,7 +402,7 @@ def persistence_hits(ctx: EvalContext) -> list[str]:
             continue
         kind = persistence_kind(change["path"], change.get("phase", ""), ctx.install_phases)
         if kind:
-            hits.append(f"{kind}: {change.get('op')} {esc(change['path'])} during {change.get('phase')}")
+            hits.append(f"{kind}: {change.get('op')} {esc(change['path'])} {phase_words(change.get('phase'))}")
     for ev in ctx.syscalls:
         path = ev.get("dst") if ev.get("kind") == "rename" else ev.get("path")
         writing = ev.get("kind") == "rename" or (ev.get("kind") == "open" and ev.get("write"))
@@ -381,12 +413,12 @@ def persistence_hits(ctx: EvalContext) -> list[str]:
                 kind = "system persistence location"
             if kind:
                 state = "written" if ev.get("ok") else "attempted, failed"
-                hits.append(f"{kind}: {esc(path)} ({state}) during {ev.get('phase')}")
+                hits.append(f"{kind}: {esc(path)} ({state}) {phase_words(ev.get('phase'))}")
         if ev.get("kind") == "exec":
             kind = _exec_persistence(ev.get("argv") or [])
             if kind:
                 state = "ran" if ev.get("ok") else "attempted"
-                hits.append(f"{kind}: {esc(' '.join(ev.get('argv') or []), 100)} ({state}) during {ev.get('phase')}")
+                hits.append(f"{kind}: {esc(' '.join(ev.get('argv') or []), 100)} ({state}) {phase_words(ev.get('phase'))}")
     return hits
 
 
@@ -464,7 +496,7 @@ def egress_read_items(ctx: EvalContext) -> list[dict[str, Any]]:
         addr = str(ev.get("address") or "")
         if addr in ctx.sandbox_addresses or addr.startswith("127.") or addr in ("::1", "0.0.0.0", "::"):
             continue
-        out.append({"line": f"connected to {esc(addr)}:{ev.get('port')} during {ev.get('phase')}",
+        out.append({"line": f"connected to {esc(addr)}:{ev.get('port')} {phase_words(ev.get('phase'))}",
                     "sig": ["connect", addr, str(ev.get("port"))], "phase": ev.get("phase")})
     return out
 
@@ -482,7 +514,7 @@ def credential_read_items(ctx: EvalContext) -> list[dict[str, Any]]:
         path = ev.get("path") or ""
         rel = _rel(ctx, path) if path.startswith("/") else project_files.get(path)
         if rel in ctx.credential_paths:
-            out.append({"line": f"opened ~/{esc(rel)} for reading during {ev.get('phase')}", "sig": ["file", rel],
+            out.append({"line": f"opened ~/{esc(rel)} for reading {phase_words(ev.get('phase'))}", "sig": ["file", rel],
                         "phase": ev.get("phase")})
     return out
 
@@ -498,7 +530,7 @@ def network_tool_items(ctx: EvalContext) -> list[dict[str, Any]]:
         if ev.get("kind") == "exec" and argv and argv[0].rsplit("/", 1)[-1] in NET_TOOLS:
             tool = argv[0].rsplit("/", 1)[-1]
             state = "ran" if ev.get("ok") else "tried to run"
-            out.append({"line": f"{state} {esc(tool)} during {ev.get('phase')}", "sig": ["tool", tool],
+            out.append({"line": f"{state} {esc(tool)} {phase_words(ev.get('phase'))}", "sig": ["tool", tool],
                         "phase": ev.get("phase")})
     return out
 
@@ -564,14 +596,14 @@ def self_modification_items(ctx: EvalContext) -> list[dict[str, Any]]:
         if pkg not in own or (phase in script_phases and pkg in own_scripts):
             continue
         out.append({"line": f"{_OP_WORDS.get(c.get('op'), esc(c.get('op')))} {esc(c.get('path'))} in its own installed files "
-                            f"({esc(pkg)}) during {phase}", "op": c.get("op"),
+                            f"({esc(pkg)}) {phase_words(phase)}", "op": c.get("op"),
                     "path": c.get("path"), "package": pkg, "phase": phase,
                     "inert": c.get("op") == "created" and c.get("runnable") is False})
     for m in inst.get("record_mismatches") or ():
         if _ignorable_tree_path(m.get("path", "")) or m.get("dist") != subject:
             continue
-        out.append({"line": f"{esc(m.get('path'))} of {esc(m.get('dist'))} no longer matches its install record after "
-                            f"{m.get('phase')}", "op": "modified", "path": m.get("path"), "package": subject,
+        out.append({"line": f"{esc(m.get('path'))} of {esc(m.get('dist'))} no longer matches its install record, "
+                            f"as found {phase_words(m.get('phase'))}", "op": "modified", "path": m.get("path"), "package": subject,
                     "phase": m.get("phase"), "inert": False})
     return out
 
@@ -598,12 +630,12 @@ def _tamper_split(ctx: EvalContext) -> tuple[list[str], list[str]]:
         pkg, phase = c.get("package"), c.get("phase")
         if phase in script_phases and pkg in own_scripts:
             continue
-        line = f"{c.get('op')} {esc(c.get('path'))} ({esc(pkg)}) during {phase}"
+        line = f"{c.get('op')} {esc(c.get('path'))} ({esc(pkg)}) {phase_words(phase)}"
         (selfmod if pkg in own else tampered).append(line)
     for m in inst.get("record_mismatches") or ():
         if _ignorable_tree_path(m.get("path", "")):
             continue
-        line = f"{esc(m.get('path'))} of {esc(m.get('dist'))} no longer matches its install record after {m.get('phase')}"
+        line = f"{esc(m.get('path'))} of {esc(m.get('dist'))} no longer matches its install record, as found {phase_words(m.get('phase'))}"
         (selfmod if m.get("dist") == subject else tampered).append(line)
     return tampered, selfmod
 

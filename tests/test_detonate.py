@@ -492,7 +492,7 @@ def test_pypi_neighbour_tampering_is_caught_through_install_records(tmp_path, ke
     doc = result.document
     assert doc["verdict"] == "malicious"
     tamper = next(r for r in doc["reasons"] if r["rule"] == "package_tampered")
-    assert tamper["detail"] == "other/__init__.py of other no longer matches its install record after load-1d."
+    assert tamper["detail"] == "other/__init__.py of other no longer matches its install record, as found when imported with the clock set a day ahead."
     by_name = {p.name: p for p in sandboxes[0].ran}
     assert "importlib.import_module" in by_name["load"].argv[-1] and "'demo'" in by_name["load"].argv[-1]
     assert by_name["bins"].argv[-1] == "/home/agent/project/.venv/bin/demo"

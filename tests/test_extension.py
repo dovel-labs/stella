@@ -389,8 +389,8 @@ def test_a_stealing_extension_is_malicious_and_its_own_secret_only_suspicious(tm
                                                     "exfil.stella-quarantine-test.invalid.")
     assert rules["own_secret_sent"]["detail"] == ("Sent its own planted secret vscode_own_secret to "
                                                   "exfil.stella-quarantine-test.invalid.")
-    assert rules["credential_read"]["detail"].startswith("Opened ~/.config/Code/User/settings.json for reading during "
-                                                         "activate")
+    assert rules["credential_read"]["detail"].startswith("Opened ~/.config/Code/User/settings.json for reading when "
+                                                         "activated as an editor extension")
     assert doc["conditions"]["phases"] == ["install", "activate", "activate-1d", "activate-30d", "activate-ci"]
     assert "context.secrets (the extension's own store)" in doc["conditions"]["honeytokens"]
     assert {f["check"] for f in doc["static"]} == {"activation_everywhere", "new_capability", "publisher_changed"}
@@ -424,7 +424,7 @@ def test_an_extension_tampering_with_another_is_caught(tmp_path, key):
                           sandbox_factory=factory, rng=random.Random(2), kind="ide_extension")
     rules = {r["rule"]: r["detail"] for r in result.document["reasons"]}
     assert result.document["verdict"] == "malicious"
-    assert "ms-python.python-2026.2.0/out/extension.js (ms-python.python-2026.2.0) during activate" in rules["package_tampered"]
+    assert "ms-python.python-2026.2.0/out/extension.js (ms-python.python-2026.2.0) when activated as an editor extension" in rules["package_tampered"]
     assert "secret-sync-1.1.0/cache.json" in rules["package_self_modified"]
 
 

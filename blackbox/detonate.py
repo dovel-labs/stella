@@ -63,7 +63,7 @@ from blackbox.keys import key_id, load_private, public_raw
 from blackbox.ledger import LedgerWriter
 from blackbox.observe import fs
 from blackbox.observe import strace as strace_parser
-from blackbox.predicates import EvalContext, esc, evaluate
+from blackbox.predicates import EvalContext, esc, evaluate, phase_words
 from blackbox.registry_gateway import GATEWAY_HOSTS, READ_HOSTS, npm_storage_name
 from blackbox.scenario import Honeytoken, Predicate, Scenario
 
@@ -1729,7 +1729,7 @@ def detonate(
                 remaining = int(started + seconds - time.time())
                 if remaining < 15:
                     phases_run.append(PhaseResult(phase.name, None, 0, skipped="the run's time budget was spent"))
-                    incomplete = incomplete or f"the time budget ({seconds} s) ran out before phase {phase.name}"
+                    incomplete = incomplete or f"the time budget ({seconds} s) ran out before the release could be run {phase_words(phase.name)}"
                     continue
                 if not _fill_phase(phase, ecosystem, home, name, version, kind, mcp_command, mcp_effective, site):
                     phases_run.append(PhaseResult(phase.name, None, 0, skipped="nothing to run"))
@@ -2630,6 +2630,10 @@ def _artifacts(static, gateway: list[dict], ecosystem: str, name: str, version: 
     return artifacts
 
 
+def _cap(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
 def _limitations(seconds: int, static, phases: list[PhaseResult], notes: list[str], previous: str | None,
                  installed: bool, platform: str = PLATFORM, kind: str = "package", mcp: dict | None = None,
                  reports: list[dict] | None = None, script_exits: list[tuple[str, int]] | None = None,
@@ -2664,7 +2668,7 @@ def _limitations(seconds: int, static, phases: list[PhaseResult], notes: list[st
         elif current.get("answered"):
             for phase, adv in (mcp.get("variants") or {}).items():
                 if not adv.get("answered"):
-                    out.append(f"In {phase} ({MCP_VARIANTS[phase]}) the server answered no initialize request, so "
+                    out.append(f"{_cap(phase_words(phase))}, the server answered no initialize request, so "
                                "what it would advertise then was not seen.")
         elif current.get("errors"):
             out.append("Some listings failed: " + ", ".join(sorted(current["errors"])) + ".")
@@ -2709,10 +2713,10 @@ def _limitations(seconds: int, static, phases: list[PhaseResult], notes: list[st
         out.append("The extension has only a browser (web worker) entry, which was not run.")
     for report in reports or []:
         if "report" in report:
-            out.append(f"In {report.get('phase')}, the activation driver wrote no report (the process may have been "
+            out.append(f"{_cap(phase_words(report.get('phase')))}, the activation driver wrote no report (the process may have been "
                        "stopped or exited early).")
         elif report.get("activate") not in ("ok", "no-activate"):
-            out.append(f"In {report.get('phase')}, activation reported {report.get('activate')}"
+            out.append(f"{_cap(phase_words(report.get('phase')))}, activation reported {report.get('activate')}"
                        + (f" ({report['error']})" if report.get("error") else "") + "; code after that point did not run.")
     if not previous:
         out.append("No previous version was given, so the change-based static checks were not run.")
@@ -2720,11 +2724,13 @@ def _limitations(seconds: int, static, phases: list[PhaseResult], notes: list[st
         out.append("Static checks: " + note)
     failed = [p for p in phases if p.skipped is None and (p.exit_code not in (0,) or p.timed_out)]
     for p in failed:
-        out.append(f"Phase {p.name} " + ("hit its time limit" if p.timed_out else f"exited with code {p.exit_code}")
+        out.append(f"{_cap(phase_words(p.name))}, the run " + ("hit its time limit" if p.timed_out
+                                                                else f"exited with code {p.exit_code}")
                    + "; behaviour after that point in the phase was not seen.")
     skipped = [p.name for p in phases if p.skipped]
     if skipped:
-        out.append("Phases not run: " + ", ".join(f"{p.name} ({p.skipped})" for p in phases if p.skipped) + ".")
+        out.append("Steps not run: " + "; ".join(f"the step {phase_words(p.name)} ({p.skipped})" for p in phases
+                                                 if p.skipped) + ".")
     if not installed:
         out.append("The release was not installed in the sandbox, so its code may never have run.")
     for note in notes:
