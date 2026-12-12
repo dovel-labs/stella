@@ -226,6 +226,31 @@ def docker_arch() -> str | None:
     return arch if proc.returncode == 0 and arch else None
 
 
+def _write_atomic(path: Path, data: bytes, mode: int) -> None:
+    """Write `data` to `path` through a temp file created with `mode`, then rename over it."""
+    tmp = path.with_name(path.name + f".{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _tighten(path: Path, mode: int) -> None:
+    """Drop group and other permissions from `path` if it has any. Quiet on failure."""
+    try:
+        if path.stat().st_mode & 0o077:
+            os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 class DockerRuntime:
     name = "docker"
     _strace_ok: bool | None = None
@@ -279,12 +304,20 @@ class DockerRuntime:
     # -- image and CA -----------------------------------------------------------------
 
     def _ensure_ca(self) -> tuple[Path, Path]:
-        CA_DIR.mkdir(parents=True, exist_ok=True)
+        """The sandbox CA, made on first use. The key is never readable by group or others: the
+        directory is 700 and the key is written through a 600 temp file, so there is no window with a
+        looser mode. On POSIX an older, looser key or directory is tightened. ca.pem is public."""
+        CA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         cert, key = CA_DIR / "ca.pem", CA_DIR / "ca.key"
+        posix = os.name == "posix"
+        if posix:
+            _tighten(CA_DIR, 0o700)
         if not cert.exists() or not key.exists():
             cert_pem, key_pem = make_ca()
-            cert.write_bytes(cert_pem)
-            key.write_bytes(key_pem)
+            _write_atomic(key, key_pem, 0o600)
+            _write_atomic(cert, cert_pem, 0o644)
+        elif posix:
+            _tighten(key, 0o600)
         return cert, key
 
     def _ensure_enforce_so(self) -> Path:

@@ -592,7 +592,7 @@ consumer's verifier must accept them first.
    ```
    The verdict must be `malicious` and the check must pass. The first run builds
    `blackbox-sandbox-quarantine:v3` and writes the sandbox CA to `sandbox/.ca/` (git-ignored). The CA's
-   private key stays on the host; it only signs the per-run certificates the sealed network presents.
+   private key stays on the host; it only signs the per-run certificates the sealed network presents. The CA key is kept mode 600 in a 700 directory (an older looser key is tightened on the next run), and each checkout has its own CA.
 6. **The worker token in a file only the worker's user can read**, never in argv or in the unit file:
    `/etc/stella/quarantine.env` containing `DARWIN_QUARANTINE_TOKEN=...`, mode 600.
 7. **Run the worker as a service**, after Docker:
