@@ -216,3 +216,21 @@ def test_static_findings_are_compared_with_the_base_too(tmp_path, key):
     assert [f["check"] for f in result.document["static"]] == ["maintainer_added"]
     assert "since 1.0.0" in result.document["static"][0]["detail"]
     assert result.outcome["shadow"]["static"] == [] and result.outcome["shadow"]["verdict"] == "no_harm_observed"
+
+
+def test_the_reason_for_no_publish_times_names_the_ecosystem_stella_does_not_read():
+    tail = ": nothing was subtracted, so every signal and finding this release showed is a reason."
+    for eco in ("openvsx", "vscode", "git"):
+        why = baseline.aged_candidates(None, "1.2.0", 14, eco)[1]
+        assert why == f"Stella does not yet read publish times for {eco} releases"
+        assert release_diff.statement(release_diff.NOT_POSSIBLE, None, why) == \
+            f"No comparison was possible ({why}){tail}"
+
+
+def test_the_registry_lacks_publish_times_wording_stays_for_npm_and_pypi():
+    old = "the registry metadata gives no publish times for this ecosystem"
+    for eco in ("npm", "pypi", None):
+        assert baseline.aged_candidates(None, "1.2.0", 14, eco)[1] == old
+    assert release_diff.statement(release_diff.NOT_POSSIBLE, None, old) == (
+        f"No comparison was possible ({old}): nothing was subtracted, so every signal and finding this release "
+        "showed is a reason.")

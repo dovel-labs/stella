@@ -360,13 +360,16 @@ def version_key(version: str) -> tuple[int, ...]:
     return tuple(int(n[:18]) for n in re.findall(r"\d+", version.split("+", 1)[0].split("-", 1)[0])[:6])
 
 
-def aged_candidates(history: list[dict[str, Any]] | None, version: str, age_days: int
+def aged_candidates(history: list[dict[str, Any]] | None, version: str, age_days: int, ecosystem: str | None = None
                     ) -> tuple[list[dict[str, Any]], str | None, str | None]:
     """(candidates newest first, why none, the release's own publish time): final, still listed releases of a lower
     version published at least `age_days` before the release under test, the highest version first. The dependency-cooldown idea (a minimum release
     age) applied to behaviour: a release the ecosystem has lived with that long without it being pulled is the best
     anchor available without a person's decision."""
     if history is None:
+        if ecosystem is not None and ecosystem not in ("npm", "pypi"):
+            # not that the registry lacks them (Open VSX publishes one per version): Stella does not read them yet
+            return [], f"Stella does not yet read publish times for {ecosystem} releases", None
         return [], "the registry metadata gives no publish times for this ecosystem", None
     own = next((h for h in history if h["version"] == version), None)
     published = _time(own["published"]) if own else None

@@ -2017,7 +2017,7 @@ def detonate(
             history = (package_static.release_history(static_source or package_static.HttpSource(), ecosystem, name)
                        if ecosystem in ("npm", "pypi") else None)
             candidates, why_none, work["published_own"] = baseline_mod.aged_candidates(history, version,
-                                                                                       baseline_age_days)
+                                                                                       baseline_age_days, ecosystem)
             if job_base is not None:
                 known = next((h for h in history or [] if h["version"] == job_base), None)
                 age = (baseline_mod.aged_candidates([*(history or [])], version, 0)[0] if known else [])
