@@ -267,6 +267,8 @@ def process_job(client: DarwinClient, job: dict[str, Any], key_path: Path, out_d
                              # an MCP server's launch, passed as the job carries it: detonate validates it as untrusted
                              # input and ignores an invalid one (blackbox/mcp_launch.py), so it never fails the job
                              **({"launch": job["launch"]} if job.get("launch") is not None else {}),
+                             # an approved comparison base, validated by detonate like launch; ignored if malformed
+                             **({"job_baseline": job["baseline"]} if job.get("baseline") is not None else {}),
                              **(rules or {}))
     except Exception as exc:  # no verdict could be produced: tell Darwin, keep the lease honest
         reason = f"detonation failed before a verdict existed: {type(exc).__name__}: {str(exc)[:300]}"
@@ -288,7 +290,8 @@ def run_worker(darwin_url: str, key_path: Path, out_dir: Path, once: bool, worke
                arch_check: Callable[[], str | None] | None = None, ca_check: Callable[[], str | None] | None = None,
                log: Callable[[str], None] | None = None, sleep: Callable[[float], None] = time.sleep,
                test_packages: Path | None = None, sweep: Callable[[], list[str]] | None = None,
-               rules: str = "classic", shadow_rules: bool = False, baseline_cache: Path | None = None) -> int:
+               rules: str = "classic", shadow_rules: bool = False, baseline_cache: Path | None = None,
+               baseline_age_days: int = 14, first_seen_policy: str = "age") -> int:
     """Claim and detonate until there is nothing to do (`once`: at most one job) or forever (loop). `test_packages`:
     test mode (the module docstring). `sweep`: what removes the sandboxes killed processes left (default: the docker
     runtime's sweep_orphans when detonating for real), before every claim."""
@@ -345,6 +348,8 @@ def run_worker(darwin_url: str, key_path: Path, out_dir: Path, once: bool, worke
         rule_options["shadow_rules"] = True
     if rule_options:
         rule_options["baseline_cache"] = Path(baseline_cache) if baseline_cache else Path(out_dir) / "baseline-cache"
+        rule_options["baseline_age_days"] = baseline_age_days
+        rule_options["first_seen_policy"] = first_seen_policy
     done = 0
     backoff = poll_seconds
     while True:

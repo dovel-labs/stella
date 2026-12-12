@@ -148,6 +148,17 @@
             "answered": { "type": "string", "minLength": 1 }
           }
         },
+        "jobBaseline": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status"],
+          "description": "Optional (added compatibly to v1), present only when the job carried a baseline field: used (with the version) or ignored (with the problem).",
+          "properties": {
+            "status": { "enum": ["used", "ignored"] },
+            "version": { "type": "string", "minLength": 1 },
+            "problem": { "type": "string", "minLength": 1 }
+          }
+        },
         "addedDependencies": {
           "type": "array",
           "description": "Agent skills: distributions installed in the sandbox for modules the skill's scripts import but do not declare. resolvedBy: table (Stella's module-to-distribution table) or pypi (the PyPI project of exactly the module's name).",
@@ -182,7 +193,7 @@
       "required": ["rules", "comparison", "statement", "standing", "notes"],
       "properties": {
         "rules": { "type": "string", "minLength": 1, "description": "The rule set's version, e.g. release-diff-1." },
-        "previousVersion": { "type": "string", "minLength": 1, "description": "Equals job.previousVersion; required unless comparison is no_previous_version." },
+        "previousVersion": { "type": "string", "minLength": 1, "description": "Equals job.previousVersion when present. The comparison base is baseline.version, which need not be the previous version." },
         "comparison": {
           "enum": ["compared", "not_possible", "no_previous_version"],
           "description": "compared: the previous version's observations were available and subtracted. not_possible: a previous version was named but could not be run or had no usable observations (or showed harm); nothing was subtracted. no_previous_version: none was named."
@@ -191,13 +202,21 @@
         "baseline": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["source", "image"],
-          "description": "Where the previous version's observations came from: a run in the same sandbox for this verdict, or the worker's cache of an earlier run under the same image and rules.",
+          "required": ["source", "image", "version", "chosenBy"],
+          "description": "The comparison base. version: the release compared with. chosenBy: aged (the newest final release still listed that was published at least the worker's minimum age before this one, from the registry's metadata) or approved (the job's baseline field). publishedAt and ageDays: its publish time and its age in whole days when this release was published. source: where its observations came from, a run in a sandbox for this verdict or the worker's cache of an earlier run under the same image and rules.",
           "properties": {
             "source": { "enum": ["sandbox_run", "cache"] },
             "image": { "type": "string", "minLength": 1 },
-            "runId": { "type": "string", "minLength": 1 }
+            "runId": { "type": "string", "minLength": 1 },
+            "version": { "type": "string", "minLength": 1 },
+            "chosenBy": { "enum": ["aged", "approved"] },
+            "publishedAt": { "type": "string", "minLength": 1 },
+            "ageDays": { "type": "integer", "minimum": 0 }
           }
+        },
+        "firstSeenPolicy": {
+          "enum": ["age", "approval"],
+          "description": "How a signature the worker saw appear as new in an earlier release becomes standing: age (once the aged base carries it) or approval (only once an approved base carries it)."
         },
         "standing": {
           "type": "array",
@@ -210,7 +229,7 @@
               "rule": { "type": "string", "minLength": 1 },
               "label": { "enum": ["observed", "inferred"] },
               "detail": { "type": "string" },
-              "previousVersion": { "type": "string", "minLength": 1, "description": "The version that showed the same signal." }
+              "previousVersion": { "type": "string", "minLength": 1, "description": "The version that showed the same signal: baseline.version." }
             }
           }
         },

@@ -30,6 +30,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -160,12 +161,18 @@ def split(signals: list[dict[str, Any]], previous: list[dict[str, Any]]) -> tupl
     return new, standing
 
 
+# The modules whose code decides what a run observes, signs and concludes: their digest is the worker's rules identifier
+# (`conditions.rulesId`, sent on claim) and part of every cache key, so a worker with other rules never reuses a record.
+RULES_MODULES = ("predicates.py", "baseline.py", "release_diff.py", "detonate.py", "mcp_launch.py", "mcp_driver.py",
+                 "mcp_static.py", "package_static.py", "extension_static.py", "skill_static.py", "text_signals.py")
+
+
 def rules_digest() -> str:
-    """What the signatures are made by: these modules' source, line endings normalised (a change to any of them makes
-    earlier cache entries unusable)."""
+    """What the signatures, findings and not_run causes are made by: these modules' source, line endings normalised (a
+    change to any of them makes earlier cache entries unusable and changes the rules identifier)."""
     digest = hashlib.sha256(release_diff.RULES_ID.encode())
     here = Path(__file__).resolve().parent
-    for name in ("predicates.py", "baseline.py", "release_diff.py"):
+    for name in RULES_MODULES:
         digest.update(name.encode() + b"\0" + (here / name).read_bytes().replace(b"\r\n", b"\n"))
     return digest.hexdigest()[:16]
 
@@ -193,10 +200,15 @@ class Cache:
             return None
         return entry
 
-    def put(self, key: dict[str, str], run_id: str, installed: bool, harm: list[str],
-            signals: list[dict[str, Any]]) -> dict[str, Any]:
+    def put(self, key: dict[str, str], run_id: str, installed: bool, harm: list[str], signals: list[dict[str, Any]],
+            verdict: str | None = None, reasons: list[str] | None = None, decided_by: str | None = None,
+            published: str | None = None, mcp: dict[str, Any] | None = None) -> dict[str, Any]:
+        """One release's record: its signatures, and from its own verdict which of them raised review (`reasons`, the
+        signature keys), the verdict, which rules decided it, and its publish time."""
         entry = {"schema": SCHEMA, "key": key, "runId": run_id, "installed": installed, "harm": harm,
-                 "signals": stored_signals(signals), "stored": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+                 "signals": stored_signals(signals), "stored": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                 "verdict": verdict, "reasons": sorted(set(reasons or [])), "decidedBy": decided_by,
+                 "published": published, **({"mcp": mcp} if mcp else {})}
         self.root.mkdir(parents=True, exist_ok=True)
         path = self._path(key)
         tmp = path.with_suffix(f".{os.getpid()}.tmp")
@@ -205,11 +217,93 @@ class Cache:
         return entry
 
 
+    def _ledger(self, ecosystem: str, name: str, kind: str, image: str) -> Path:
+        key = {"ecosystem": ecosystem, "name": name, "kind": kind, "image": image, "rules": release_diff.RULES_ID,
+               "rulesDigest": rules_digest()}
+        return self.root / ("first-seen-" + hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest() + ".json")
+
+    def first_seen(self, ecosystem: str, name: str, kind: str, image: str) -> dict[str, dict[str, Any]]:
+        """{signature key: {"version", "published", "verdict"}}: the release in which the worker saw each signature of
+        this package appear as new (a reason, raising review)."""
+        try:
+            data = json.loads(self._ledger(ecosystem, name, kind, image).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def record_first_seen(self, ecosystem: str, name: str, kind: str, image: str, keys: list[str], version: str,
+                          published: str | None, verdict: str) -> None:
+        if not keys:
+            return
+        data = self.first_seen(ecosystem, name, kind, image)
+        for k in keys:
+            old = data.get(k)
+            if old is None or (published and old.get("published") and published < old["published"]):
+                data[k] = {"version": version, "published": published, "verdict": verdict}
+        self.root.mkdir(parents=True, exist_ok=True)
+        path = self._ledger(ecosystem, name, kind, image)
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, sort_keys=True, indent=1) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+
+
+def sig_key(signal: dict[str, Any]) -> str:
+    return json.dumps(signal["sig"])
+
+
 def entry_from_run(key: dict[str, str], outcome: dict[str, Any]) -> dict[str, Any]:
-    """A cache entry from a baseline run's outcome (not stored)."""
+    """A cache entry from a baseline run's outcome (not stored). Such a run is decided under the classic rules, so every
+    suspicious-only signal it showed raised review: all of them are its reasons."""
+    signals = outcome.get("baseline_signals") or []
     return {"schema": SCHEMA, "key": key, "runId": outcome.get("run_id", ""), "installed": bool(outcome.get("installed")),
             "harm": [r["predicate"] for r in outcome.get("harm_predicates") or [] if r.get("true")],
-            "signals": outcome.get("baseline_signals") or []}
+            "signals": signals, "verdict": outcome.get("verdict"), "reasons": [json.dumps(s["sig"]) for s in signals],
+            "decidedBy": "classic", "published": outcome.get("published"),
+            **({"mcp": outcome["mcp_digest"]} if outcome.get("mcp_digest") else {})}
+
+
+def _time(text: str | None) -> datetime | None:
+    if not isinstance(text, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def version_key(version: str) -> tuple[int, ...]:
+    """A release's numeric parts, for "older than the release under test" within its own line (1.10.0 > 1.9.1)."""
+    return tuple(int(n) for n in re.findall(r"\d+", version.split("+", 1)[0].split("-", 1)[0])[:6])
+
+
+def aged_candidates(history: list[dict[str, Any]] | None, version: str, age_days: int
+                    ) -> tuple[list[dict[str, Any]], str | None, str | None]:
+    """(candidates newest first, why none, the release's own publish time): final, still listed releases of a lower
+    version published at least `age_days` before the release under test, the highest version first. The dependency-cooldown idea (a minimum release
+    age) applied to behaviour: a release the ecosystem has lived with that long without it being pulled is the best
+    anchor available without a person's decision."""
+    if history is None:
+        return [], "the registry metadata gives no publish times for this ecosystem", None
+    own = next((h for h in history if h["version"] == version), None)
+    published = _time(own["published"]) if own else None
+    if published is None:
+        return [], "the registry metadata gives no publish time for this release", None
+    limit = published - timedelta(days=age_days)
+    mine = version_key(version)
+    out = []
+    for h in history:
+        t = _time(h.get("published"))
+        if (h["version"] == version or not h.get("final") or not h.get("listed") or t is None or t > limit
+                or version_key(h["version"]) >= mine):
+            continue
+        out.append({**h, "ageDays": int((published - t).total_seconds() // 86400)})
+    # newest by version, not by date: a backport to an older line published last is not this release's predecessor
+    out.sort(key=lambda h: (version_key(h["version"]), h["published"]), reverse=True)
+    if not out:
+        return [], f"no earlier final release still listed was published at least {age_days} days before this one", \
+            own["published"]
+    return out, None, own["published"]
 
 
 def usable(entry: dict[str, Any] | None) -> str | None:

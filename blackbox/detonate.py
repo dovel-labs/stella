@@ -1545,30 +1545,67 @@ def _previous_observations(ecosystem: str, name: str, previous: str, kind: str, 
     return {"entry": None if why else entry, "why": why, "meta": None if why else meta}
 
 
-def _decide_under(rules: str, harm: list[dict], suspicious: list[dict], static, completed: bool,
-                  incomplete: str | None, previous: str | None, signals: list[dict[str, Any]],
-                  prev_state: dict[str, Any], tokens: dict[str, str]):
-    """(verdict, reasons, authority, static findings for the document, releaseDiff block or None) under one rule set."""
-    findings, notes = release_diff.split_static(static.findings, static.demoted, rules)
-    findings = [{"check": f["check"], "detail": clean_detail(f["detail"])} for f in findings]
+def _release_diff_static(kind: str, ecosystem: str, name: str, version: str, previous: str | None,
+                         base: str | None, static, pkg_static: dict[str, list], mcp: dict[str, Any],
+                         base_entry: dict[str, Any] | None, source, job_artifacts) -> dict[str, list]:
+    """Static findings and notes under the release-diff rules, against the comparison base: what the base had is a note
+    (or nothing); what changed since the job's previous version but not since the base is a note ("changed since ...").
+    With no base, nothing is subtracted: the classic findings, all of them."""
+    classic_pkg = pkg_static["findings"] + [{"check": d["check"], "detail": d["classic_detail"]} for d in pkg_static["demoted"]]
+    classic_mcp = (mcp.get("classic_findings") or []) if mcp else []
+    variant = (mcp.get("variant_findings") or []) if mcp else []
+    if base is None:
+        return {"findings": classic_pkg + classic_mcp + variant, "notes": []}
+    if base == previous:
+        found, notes = list(pkg_static["findings"]), [{"check": d["check"], "detail": d["detail"]} for d in pkg_static["demoted"]]
+    else:
+        against = static_check(kind, ecosystem, name, version, base, source, job_artifacts)
+        found = list(against.findings)
+        notes = [{"check": d["check"], "detail": d["detail"]} for d in against.demoted]
+    if mcp and (mcp.get("current") or {}).get("answered"):
+        from blackbox import mcp_static
+
+        demoted: list[dict[str, str]] = []
+        found += mcp_static.findings(mcp["current"], (base_entry or {}).get("mcp"), base, demoted)
+        notes += [{"check": d["check"], "detail": d["detail"]} for d in demoted]
+    found += variant
+    if previous and previous != base:
+        checks = {f["check"] for f in found}
+        notes += [{"check": f["check"], "detail": f"{f['detail']} (a change since {previous}; {base} already had it)"}
+                  for f in classic_pkg + classic_mcp if f["check"] not in checks]
+    return {"findings": found, "notes": notes}
+
+
+def _decide_under(rules: str, harm: list[dict], suspicious: list[dict], static, rd_static: dict[str, list] | None,
+                  completed: bool, incomplete: str | None, previous: str | None, signals: list[dict[str, Any]],
+                  prev_state: dict[str, Any], tokens: dict[str, str], base: str | None = None,
+                  first_seen: dict[str, Any] | None = None, policy: str = release_diff.DEFAULT_POLICY,
+                  approved: bool = False, age_limit: int = release_diff.DEFAULT_AGE_DAYS):
+    """(verdict, reasons, authority, static findings for the document, releaseDiff block or None, the signature keys
+    that were reasons) under one rule set (and, for release-diff, one first-seen policy)."""
     if rules == "classic":
+        findings, _ = release_diff.split_static(static.findings, static.demoted, rules)
+        findings = [{"check": f["check"], "detail": clean_detail(f["detail"])} for f in findings]
         verdict, reasons, authority = decide(harm, suspicious, findings, completed, incomplete)
-        return verdict, reasons, authority, findings, None
-    entry = prev_state.get("entry") if previous else None
-    suspicious, standing, runtime_notes = release_diff.apply(suspicious, signals, previous, entry, REASON_LABEL)
+        return verdict, reasons, authority, findings, None, []
+    findings = [{"check": f["check"], "detail": clean_detail(f["detail"])} for f in rd_static["findings"]]
+    notes = list(rd_static["notes"])
+    entry = prev_state.get("entry") if base else None
+    suspicious, standing, runtime_notes = release_diff.apply(suspicious, signals, base, entry, REASON_LABEL,
+                                                             first_seen, policy, approved)
+    new_keys = release_diff.new_signal_keys(signals, standing)
     notes = notes + runtime_notes
     verdict, reasons, authority = decide(harm, suspicious, findings, completed, incomplete)
-    if not previous:
-        comparison, why = release_diff.NO_PREVIOUS, None
-    elif entry is None:
-        comparison, why = release_diff.NOT_POSSIBLE, prev_state.get("why") or "the previous version's observations were not available"
+    if entry is None:
+        comparison = release_diff.NOT_POSSIBLE
+        why = prev_state.get("why") or "no comparison base was available"
     else:
         comparison, why = release_diff.COMPARED, None
     block = release_diff.block(previous, comparison, clean_detail(why) if why else None,
                                [{**s, "detail": sentence(clean_detail(s["detail"]))} for s in standing],
                                [{"check": n["check"], "detail": sentence(clean_detail(n["detail"]))} for n in notes],
-                               prev_state.get("meta") if entry is not None else None)
-    return verdict, reasons, authority, findings, block
+                               prev_state.get("meta") if entry is not None else None, policy, age_limit)
+    return verdict, reasons, authority, findings, block, new_keys
 
 
 def run_id_for(ecosystem: str, name: str, version: str) -> str:
@@ -1600,12 +1637,20 @@ def detonate(
     shadow_rules: bool = False,
     baseline_cache: Path | None = None,
     launch: Any = None,
+    job_baseline: Any = None,
+    baseline_age_days: int = release_diff.DEFAULT_AGE_DAYS,
+    first_seen_policy: str = release_diff.DEFAULT_POLICY,
     _baseline_of: str | None = None,
 ) -> DetonationResult:
     """Detonate one release and write its signed verdict. See the module docstring. `rules`: the rule set that decides
     (blackbox/release_diff.py); `shadow_rules`: also decide under the other one and record it in outcome.json only."""
     validate(ecosystem, name, version, previous, kind)
     release_diff.check_rules(rules)
+    if first_seen_policy not in release_diff.POLICIES:
+        raise ValueError(f"the first-seen policy is one of {', '.join(release_diff.POLICIES)}")
+    if not isinstance(baseline_age_days, int) or not 0 <= baseline_age_days <= 3650:
+        raise ValueError("the baseline age is a whole number of days from 0 to 3650")
+    job_base, job_base_problem = release_diff.parse_job_baseline(job_baseline, ecosystem)
     given_static_source = static_source  # a baseline run of the previous version reads from the same source
     mcp_args = _check_mcp_options(kind, mcp_command, mcp_args)
     # MCP servers: the job's launch (blackbox/mcp_launch.py), validated as untrusted input; an invalid one is ignored
@@ -1638,6 +1683,8 @@ def detonate(
 
     # 1. static checks, outside the sandbox (reading files never executes them)
     static = static_check(kind, ecosystem, name, version, previous, static_source, job_artifacts)
+    # the package's own static findings against the job's previous version, before an MCP listing adds its own
+    pkg_static = {"findings": list(static.findings), "demoted": list(static.demoted)}
     (run_dir / "static.json").write_bytes(json.dumps(static.to_dict(), indent=2, sort_keys=True).encode("utf-8"))
 
     plants = make_plants(rng, kind, spec.env if declared else ())
@@ -1849,19 +1896,77 @@ def detonate(
     diffing = rules == "release-diff" or shadow_rules
     signals = baseline_mod.current_signals(ctx, tokens) if (diffing or _baseline_of) else []
     harm_fired = [r["predicate"] for r in harm if r["true"]]
-    if baseline_cache is not None and sandbox is not None and image_ref != QUARANTINE_IMAGE and (diffing or _baseline_of):
-        # this run's own signatures, for the next release's comparison (no planted value is stored)
-        baseline_mod.Cache(baseline_cache).put(baseline_mod.Cache.key(ecosystem, name, version, kind, image_ref),
-                                               run_dir.name, installed, harm_fired, signals)
+    cache = (baseline_mod.Cache(baseline_cache) if baseline_cache is not None and sandbox is not None
+             and image_ref != QUARANTINE_IMAGE else None)
+    mcp_digest = None
+    if kind == "mcp_server" and (mcp.get("current") or {}).get("answered"):
+        from blackbox import mcp_static
+
+        mcp_digest = mcp_static.digest(mcp["current"])
+    # The comparison base (section 4a of docs/QUARANTINE.md): the job's approved version, else the newest final release
+    # still listed that was published at least `baseline_age_days` before this one, read from the registry's metadata.
     prev_state: dict[str, Any] = {"entry": None, "why": None, "meta": None}
-    if previous and diffing and _baseline_of is None:
-        prev_state = _previous_observations(
-            ecosystem, name, previous, kind, image_ref, baseline_cache, run_dir, key_path,
-            int(started + seconds - time.time()), test_packages, given_static_source, sandbox_factory, rng, mcp_command,
-            mcp_args, launch) if sandbox is not None else {"entry": None, "why": "this release was not run", "meta": None}
-    decided = {r: _decide_under(r, harm, suspicious, static, completed, incomplete, previous, signals, prev_state, tokens)
-               for r in release_diff.RULES if r == rules or shadow_rules}
-    verdict, reasons, authority, static_out, diff_block = decided[rules]
+    base_version: str | None = None
+    published_own: str | None = None
+    if diffing and _baseline_of is None:
+        history = (package_static.release_history(static_source or package_static.HttpSource(), ecosystem, name)
+                   if ecosystem in ("npm", "pypi") else None)
+        candidates, why_none, published_own = baseline_mod.aged_candidates(history, version, baseline_age_days)
+        if job_base is not None:
+            known = next((h for h in history or [] if h["version"] == job_base), None)
+            age = (baseline_mod.aged_candidates([*(history or [])], version, 0)[0] if known else [])
+            age_of = next((c["ageDays"] for c in age if c["version"] == job_base), None)
+            chosen = [{"version": job_base, "published": known.get("published") if known else None, "ageDays": age_of,
+                       "chosenBy": "approved"}]
+        else:
+            chosen = [{**c, "chosenBy": "aged"} for c in candidates[:2]]  # a base whose own run showed harm: the next
+        prev_state["why"] = why_none if job_base is None else None
+        if sandbox is None:
+            chosen, prev_state["why"] = [], "this release was not run"
+        for cand in chosen:
+            state = _previous_observations(
+                ecosystem, name, cand["version"], kind, image_ref, baseline_cache, run_dir, key_path,
+                int(started + seconds - time.time()), test_packages, given_static_source, sandbox_factory, rng,
+                mcp_command, mcp_args, launch)
+            prev_state = state
+            if state["entry"] is not None:
+                base_version = cand["version"]
+                meta = {**state["meta"], "version": cand["version"], "chosenBy": cand["chosenBy"]}
+                if cand.get("published"):
+                    meta["publishedAt"] = cand["published"]
+                if isinstance(cand.get("ageDays"), int):
+                    meta["ageDays"] = cand["ageDays"]
+                prev_state["meta"] = meta
+                break
+    first_seen = cache.first_seen(ecosystem, name, kind, image_ref) if cache is not None and diffing else {}
+    rd_static = (_release_diff_static(kind, ecosystem, name, version, previous, base_version, static, pkg_static, mcp,
+                                      prev_state.get("entry"), static_source, job_artifacts)
+                 if diffing else None)
+    decided = {}
+    policies = {}
+    for r in release_diff.RULES:
+        if r != rules and not shadow_rules:
+            continue
+        if r == "classic":
+            decided[r] = _decide_under(r, harm, suspicious, static, rd_static, completed, incomplete, previous, signals,
+                                       prev_state, tokens, base_version)
+            continue
+        for policy in release_diff.POLICIES:
+            policies[policy] = _decide_under(r, harm, suspicious, static, rd_static, completed, incomplete, previous,
+                                             signals, prev_state, tokens, base_version, first_seen, policy,
+                                             job_base is not None and base_version == job_base, baseline_age_days)
+        decided[r] = policies[first_seen_policy]
+    verdict, reasons, authority, static_out, diff_block = decided[rules][:5]
+    if cache is not None and (diffing or _baseline_of):
+        # this run's own record for later releases: its signatures, which of them raised review in its own verdict under
+        # the release-diff rules (or, for a run of a base version, the classic rules: every one), and that verdict
+        own = decided["release-diff"] if diffing else decided["classic"]
+        own_keys = own[5] if diffing else [baseline_mod.sig_key(s) for s in signals]
+        cache.put(baseline_mod.Cache.key(ecosystem, name, version, kind, image_ref), run_dir.name, installed, harm_fired,
+                  signals, verdict=own[0], reasons=own_keys, decided_by="release-diff" if diffing else "classic",
+                  published=published_own, mcp=mcp_digest)
+        if diffing and own[0] != "no_harm_observed":
+            cache.record_first_seen(ecosystem, name, kind, image_ref, own_keys, version, published_own, own[0])
 
     elapsed = int(time.time() - started)
     artifacts = _artifacts(static, gateway, ecosystem, name, version, notes)
@@ -1963,6 +2068,10 @@ def detonate(
             # accepts the field) or under the release-diff rules; always in outcome.json
             **({"launch": mcp_launch.conditions(spec, launch_attempts, launch_answered)}
                if spec is not None and (spec.job != "absent" or rules == "release-diff") else {}),
+            # the job's optional approved baseline, when it sent one: used, or ignored and why
+            **({"jobBaseline": ({"status": "used", "version": job_base} if job_base is not None
+                                else {"status": "ignored", "problem": job_base_problem})}
+               if job_baseline is not None else {}),
         },
         "ledger": {"head": final_record["hash"], "records": records, "keyId": key_id(private_key.public_key())},
         "decidedAt": verdict_mod.utc_now(),
@@ -1977,13 +2086,17 @@ def detonate(
                "ledger_head": final_record["hash"], "notes": _redact(static.notes + notes, tokens), "image": image_ref}
     if _baseline_of is not None or diffing:
         outcome["baseline_signals"] = baseline_mod.stored_signals(signals)
+        outcome["mcp_digest"] = mcp_digest
+    if policies:
+        # both first-seen policies, whichever decided (release_diff.POLICIES)
+        outcome["policies"] = _redact({p: {"verdict": d[0], "reasons": d[1]} for p, d in policies.items()}, tokens)
     if spec is not None:
         outcome["launch"] = mcp_launch.conditions(spec, launch_attempts, launch_answered)
     if prev_state.get("why") or prev_state.get("meta"):
         outcome["baseline"] = {"why": prev_state.get("why"), **(prev_state.get("meta") or {})}
     if mcp.get("summary") is not None:
         outcome["mcp"] = _redact(mcp["summary"], tokens)
-    for other, (o_verdict, o_reasons, _, o_static, o_block) in decided.items():
+    for other, (o_verdict, o_reasons, _, o_static, o_block, *_) in decided.items():
         if other != rules:
             # what the other rule set would have decided: recorded for comparison, never signed or posted
             outcome["shadow"] = _redact({"rules": other, "verdict": o_verdict,
@@ -2316,9 +2429,12 @@ def _mcp_findings(mcp: dict[str, Any], static, notes: list[str], previous: str |
                               "advertised": mcp_static.summary(prev_adv)})
     # the release-diff rules' notes go to static.demoted; under the classic rules they are findings again
     # (release_diff.split_static), so one listing serves both rule sets
-    static.findings += mcp_static.findings(current, prev_adv, previous, static.demoted)
+    classic = mcp_static.findings(current, prev_adv, previous)
+    static.findings += classic
     variants = mcp.get("variants") or {}
-    static.findings += mcp_static.variant_findings(current, {MCP_VARIANTS[p]: adv for p, adv in variants.items()})
+    variant = mcp_static.variant_findings(current, {MCP_VARIANTS[p]: adv for p, adv in variants.items()})
+    static.findings += variant
+    mcp["classic_findings"], mcp["variant_findings"] = classic, variant
     notes += mcp_static.change_notes(current, prev_adv, previous)
     mcp["summary"] = {"current": mcp_static.summary(current),
                       "previous": mcp_static.summary(prev_adv) if prev_adv is not None else None,

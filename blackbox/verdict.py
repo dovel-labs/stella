@@ -68,6 +68,8 @@ _TOP = ("schema", "subject", "job", "verdict", "authority", "reasons", "static",
 _TOP_OPTIONAL = ("releaseDiff",)
 RELEASE_DIFF_COMPARISONS = ("compared", "not_possible", "no_previous_version")
 BASELINE_SOURCES = ("sandbox_run", "cache")
+BASELINE_CHOICES = ("aged", "approved")
+FIRST_SEEN_POLICIES = ("age", "approval")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HEX16 = re.compile(r"[0-9a-f]{16}")
 _HEX = re.compile(r"(?:[0-9a-f]{2})+")
@@ -233,7 +235,18 @@ def document_errors(doc: Any) -> list[str]:
         out.append("conditions: expected an object")
     else:
         _keys(conditions, ("phases", "seconds", "network", "honeytokens", "image", "stella"),
-              ("runtime", "addedDependencies", "launch"), "conditions", out)
+              ("runtime", "addedDependencies", "launch", "jobBaseline"), "conditions", out)
+        if "jobBaseline" in conditions:
+            jb = conditions["jobBaseline"]
+            if not isinstance(jb, dict):
+                out.append("conditions.jobBaseline: expected an object")
+            else:
+                _keys(jb, ("status",), ("version", "problem"), "conditions.jobBaseline", out)
+                if jb.get("status") not in ("used", "ignored"):
+                    out.append("conditions.jobBaseline.status: expected 'used' or 'ignored'")
+                for key in ("version", "problem"):
+                    if key in jb:
+                        _str(jb[key], f"conditions.jobBaseline.{key}", out)
         if "launch" in conditions:
             _launch_errors(conditions["launch"], out)
         added = conditions.get("addedDependencies")
@@ -326,7 +339,10 @@ def _release_diff_errors(block: Any, job: Any, out: list[str]) -> None:
     if not isinstance(block, dict):
         out.append(f"{where}: expected an object")
         return
-    _keys(block, ("rules", "comparison", "statement", "standing", "notes"), ("previousVersion", "baseline"), where, out)
+    _keys(block, ("rules", "comparison", "statement", "standing", "notes"), ("previousVersion", "baseline",
+                                                                            "firstSeenPolicy"), where, out)
+    if "firstSeenPolicy" in block and block["firstSeenPolicy"] not in FIRST_SEEN_POLICIES:
+        out.append(f"{where}.firstSeenPolicy: expected one of {list(FIRST_SEEN_POLICIES)}")
     _str(block.get("rules"), f"{where}.rules", out)
     _str(block.get("statement"), f"{where}.statement", out)
     if block.get("comparison") not in RELEASE_DIFF_COMPARISONS:
@@ -336,19 +352,31 @@ def _release_diff_errors(block: Any, job: Any, out: list[str]) -> None:
         _str(previous, f"{where}.previousVersion", out)
         if isinstance(job, dict) and job.get("previousVersion") != previous:
             out.append(f"{where}.previousVersion: must be job.previousVersion")
-    if block.get("comparison") in ("compared", "not_possible") and "previousVersion" not in block:
-        out.append(f"{where}.previousVersion: required when a previous version was given")
     baseline = block.get("baseline")
+    base_version = previous
+    if block.get("comparison") == "compared" and not isinstance(baseline, dict):
+        out.append(f"{where}.baseline: required when the comparison was made")
     if "baseline" in block:
         if not isinstance(baseline, dict):
             out.append(f"{where}.baseline: expected an object")
         else:
-            _keys(baseline, ("source", "image"), ("runId",), f"{where}.baseline", out)
+            _keys(baseline, ("source", "image", "version", "chosenBy"), ("runId", "publishedAt", "ageDays"),
+                  f"{where}.baseline", out)
             if baseline.get("source") not in BASELINE_SOURCES:
                 out.append(f"{where}.baseline.source: expected one of {list(BASELINE_SOURCES)}")
-            _str(baseline.get("image"), f"{where}.baseline.image", out)
+            if baseline.get("chosenBy") not in BASELINE_CHOICES:
+                out.append(f"{where}.baseline.chosenBy: expected one of {list(BASELINE_CHOICES)}")
+            for key in ("image", "version"):
+                _str(baseline.get(key), f"{where}.baseline.{key}", out)
             if "runId" in baseline:
                 _str(baseline["runId"], f"{where}.baseline.runId", out)
+            if "publishedAt" in baseline and not _is_utc_time(baseline["publishedAt"]) and not (
+                    isinstance(baseline["publishedAt"], str) and re.fullmatch(
+                        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]00:00)", baseline["publishedAt"])):
+                out.append(f"{where}.baseline.publishedAt: expected an ISO-8601 UTC time")
+            if "ageDays" in baseline:
+                _int(baseline["ageDays"], f"{where}.baseline.ageDays", out)
+            base_version = baseline.get("version")
     standing = block.get("standing")
     if not isinstance(standing, list):
         out.append(f"{where}.standing: expected a list")
@@ -365,8 +393,8 @@ def _release_diff_errors(block: Any, job: Any, out: list[str]) -> None:
             if item.get("label") not in LABELS:
                 out.append(f"{at}.label: expected one of {list(LABELS)}")
             _str(item.get("detail"), f"{at}.detail", out, empty_ok=True)
-            if item.get("previousVersion") != previous:
-                out.append(f"{at}.previousVersion: must be the compared version")
+            if item.get("previousVersion") != base_version:
+                out.append(f"{at}.previousVersion: must be the compared version (releaseDiff.baseline.version)")
     notes = block.get("notes")
     if not isinstance(notes, list):
         out.append(f"{where}.notes: expected a list")

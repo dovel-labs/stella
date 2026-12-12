@@ -64,6 +64,8 @@ def npm_source(name: str, versions: dict[str, dict]) -> DictSource:
             dist["attestations"] = {"url": "x", "provenance": {"predicateType": "https://slsa.dev/provenance/v1"}}
         doc["versions"][version] = {"name": name, "version": version, "dist": dist, **spec.get("meta", {}),
                                     **spec.get("manifest", {})}
+        if spec.get("published"):  # npm's `time`: when each version was published
+            doc.setdefault("time", {})[version] = spec["published"]
     return DictSource({f"{REG}/{name.replace('/', '%2F')}": doc}, blobs)
 
 

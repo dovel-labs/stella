@@ -98,8 +98,10 @@ def key(tmp_path):
 
 
 def _source():
-    return npm_source("demo-pkg", {"1.0.0": {"files": {"index.js": "module.exports = 1;"}},
-                                   "1.0.1": {"files": {"index.js": "module.exports = 1;\n"}}})
+    return npm_source("demo-pkg", {"1.0.0": {"files": {"index.js": "module.exports = 1;"},
+                                             "published": "2026-10-01T10:00:00.000Z"},
+                                   "1.0.1": {"files": {"index.js": "module.exports = 1;\n"},
+                                             "published": "2026-11-01T10:00:00.000Z"}})
 
 
 def _run(tmp_path, key, script, **kw):

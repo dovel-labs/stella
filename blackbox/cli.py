@@ -865,6 +865,8 @@ def cmd_detonate(args) -> int:
         mcp_args=args.mcp_arg, rules=args.rules, shadow_rules=args.shadow_rules,
         baseline_cache=Path(args.baseline_cache) if args.baseline_cache else None,
         launch=json.loads(args.launch) if args.launch else None,
+        baseline_age_days=args.baseline_age_days, first_seen_policy=args.first_seen_policy,
+        job_baseline=json.loads(args.job_baseline) if args.job_baseline else None,
     )
     doc = result.document
     kind = doc["subject"].get("kind", "package")
@@ -906,7 +908,8 @@ def cmd_quarantine_worker(args) -> int:
         run_worker(args.darwin_url, Path(args.key), Path(args.out), once=args.once, worker=args.worker,
                    poll_seconds=args.poll_seconds, seconds=args.seconds,
                    test_packages=Path(args.test_packages) if args.test_packages else None,
-                   rules=args.rules, shadow_rules=args.shadow_rules,
+                   rules=args.rules, shadow_rules=args.shadow_rules, baseline_age_days=args.baseline_age_days,
+                   first_seen_policy=args.first_seen_policy,
                    baseline_cache=Path(args.baseline_cache) if args.baseline_cache else None)
     except WorkerError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -920,6 +923,12 @@ def _rules_arguments(p: argparse.ArgumentParser) -> None:
                         "this release does that the previous version did not; see docs/QUARANTINE.md)")
     p.add_argument("--shadow-rules", action="store_true",
                    help="also decide under the other rule set and record it in outcome.json (never signed or posted)")
+    p.add_argument("--baseline-age-days", type=int, default=14,
+                   help="release-diff rules: the comparison base is the newest final release published at least this "
+                        "many days before the release under test (default 14)")
+    p.add_argument("--first-seen-policy", choices=["age", "approval"], default="age",
+                   help="release-diff rules: a signature the worker saw appear stays a reason until an aged base "
+                        "carries it (age) or an approved one does (approval); both are recorded in outcome.json")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1246,6 +1255,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mcp-command", help="MCP servers: the declared executable to start (default: the only one, the "
                                          "one named after the package, or one with mcp in its name)")
     p.add_argument("--mcp-arg", action="append", default=[], help="MCP servers: an argument for the server (repeat)")
+    p.add_argument("--job-baseline", help="release-diff rules: a job's baseline object as JSON ({\"version\", "
+                                          "\"approved\": true}; see docs/QUARANTINE.md)")
     p.add_argument("--launch", help="MCP servers: a job's launch object as JSON ({\"args\", \"env\", \"source\", "
                                     "\"transport\"}; see docs/QUARANTINE.md, the launch contract)")
     p.add_argument("--key", required=True, help="Ed25519 private key that signs the ledger and the verdict")

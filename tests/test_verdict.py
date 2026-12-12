@@ -243,7 +243,10 @@ def test_the_verifier_names_the_kind(tmp_path):
 def _diff(**over):
     block = {"rules": "release-diff-1", "previousVersion": "4.17.20", "comparison": "compared",
              "statement": "Review is raised only by behaviour this release showed that 4.17.20 did not.",
-             "baseline": {"source": "cache", "image": "blackbox-sandbox-quarantine:v3@sha256:" + "c" * 64},
+             "baseline": {"source": "cache", "image": "blackbox-sandbox-quarantine:v3@sha256:" + "c" * 64,
+                          "version": "4.17.20", "chosenBy": "aged", "publishedAt": "2026-11-01T10:00:00.000Z",
+                          "ageDays": 31},
+             "firstSeenPolicy": "age",
              "standing": [{"rule": "credential_read", "label": "observed", "detail": "x", "previousVersion": "4.17.20"}],
              "notes": [{"check": "description_changed", "detail": "y"}]}
     block.update(over)
@@ -265,8 +268,12 @@ def test_a_document_with_or_without_release_diff_conforms():
 @pytest.mark.parametrize("mutate,needle", [
     (lambda b: b.update(comparison="partial"), "releaseDiff.comparison"),
     (lambda b: b.update(previousVersion="1.0.0"), "must be job.previousVersion"),
-    (lambda b: b.pop("previousVersion"), "required when a previous version was given"),
+    (lambda b: b.pop("baseline"), "baseline: required when the comparison was made"),
+    (lambda b: b["baseline"].update(chosenBy="guessed"), "baseline.chosenBy"),
+    (lambda b: b["baseline"].update(ageDays=1.5), "float"),
+    (lambda b: b.update(firstSeenPolicy="never"), "firstSeenPolicy"),
     (lambda b: b.update(comparison="not_possible"), "only a comparison that was made lists standing"),
+    (lambda b: b["baseline"].update(version="4.17.19"), "must be the compared version"),
     (lambda b: b["standing"][0].update(previousVersion="0.1"), "must be the compared version"),
     (lambda b: b["standing"][0].update(label="reported"), "label"),
     (lambda b: b["baseline"].update(source="guess"), "baseline.source"),
