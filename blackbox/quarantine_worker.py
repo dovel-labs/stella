@@ -278,6 +278,14 @@ def process_job(client: DarwinClient, job: dict[str, Any], key_path: Path, out_d
         return f"job {job_id}: failed ({reason})" + ("" if status == 204 else f"; Darwin was not told ({why}), the lease will lapse")
     ledger_b64 = ledger_upload(result.run_dir / "ledger.jsonl")
     status, why = client.post_verdict(job_id, result.document, result.signature, ledger_b64, sleep)
+    # The shadow comparison (--shadow-rules), deferred until the verdict is posted: it never changes what was posted
+    # and never raises; what it found or what failed goes to the run's outcome.json.
+    finish = getattr(result, "finish_shadow", None)
+    if callable(finish):
+        try:
+            finish()
+        except Exception as exc:
+            log(f"job {job_id}: the shadow comparison failed: {type(exc).__name__}")
     if status != 201:
         return (f"job {job_id}: verdict {result.document['verdict']} NOT accepted ({why}); the lease will lapse "
                 f"(the signed verdict stays in {result.run_dir})")
@@ -348,6 +356,8 @@ def run_worker(darwin_url: str, key_path: Path, out_dir: Path, once: bool, worke
         rule_options["rules"] = rules
     if shadow_rules:
         rule_options["shadow_rules"] = True
+        if rules == release_diff.DEFAULT_RULES:
+            rule_options["defer_shadow"] = True  # the classic verdict is posted before the release-diff work runs
     if rule_options:
         rule_options["baseline_cache"] = Path(baseline_cache) if baseline_cache else Path(out_dir) / "baseline-cache"
         rule_options["baseline_age_days"] = baseline_age_days
