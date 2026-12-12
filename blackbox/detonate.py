@@ -2269,8 +2269,12 @@ def detonate(
             **({"retry": retry or RETRY_MAY_HELP} if retry_hints and verdict == "not_run" else {}),
             **({"rulesId": baseline_mod.rules_digest()} if retry_hints else {}),
             # the job's optional approved baseline, when it sent one: used, or ignored and why
-            **({"jobBaseline": ({"status": "used", "version": job_base} if job_base is not None
-                                else {"status": "ignored", "problem": job_base_problem})}
+            # (the classic rules compare with nothing, so under them a valid one is ignored too, and the document says so)
+            **({"jobBaseline": ({"status": "used", "version": job_base}
+                                if job_base is not None and rules == "release-diff"
+                                else {"status": "ignored",
+                                      "problem": job_base_problem or "the classic rules decided this verdict and do "
+                                                                     "not compare with a baseline"})}
                if job_baseline is not None else {}),
         },
         "ledger": {"head": final_record["hash"], "records": records, "keyId": key_id(private_key.public_key())},

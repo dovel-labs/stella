@@ -185,6 +185,18 @@ def test_an_invalid_job_baseline_is_ignored_with_a_note_and_the_aged_base_used(t
     assert result.document["releaseDiff"]["baseline"]["chosenBy"] == "aged"
 
 
+def test_under_the_classic_rules_a_valid_job_baseline_is_reported_as_ignored(tmp_path, key):
+    script = {"install": install_versioned, "load": telemetry_from("1.0.1")}
+    result = det.detonate("npm", "demo-pkg", "1.0.3", key, tmp_path / "out-classic", previous="1.0.2",
+                          static_source=_source(), rng=random.Random(1), rules="classic",
+                          job_baseline={"version": "1.0.1", "approved": True},
+                          sandbox_factory=lambda rd, home, **k: FakeSandbox(rd, home, script=script))
+    assert result.document["conditions"]["jobBaseline"] == {
+        "status": "ignored", "problem": "the classic rules decided this verdict and do not compare with a baseline"}
+    assert "releaseDiff" not in result.document
+    _check_signed(result, key)
+
+
 def test_no_publish_time_or_no_old_release_means_no_comparison(tmp_path, key):
     no_times = npm_source("demo-pkg", {"1.0.0": {"files": {"index.js": "1"}}, "1.0.1": {"files": {"index.js": "1"}}})
     result = run(tmp_path, key, "1.0.1", "1.0.0", source=no_times)
