@@ -54,6 +54,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from blackbox import PROTOCOL_VERSION, __version__
+from blackbox import baseline as baseline_mod
 from blackbox import node_versions, package_static, python_versions, release_diff, verdict as verdict_mod
 from blackbox.authority import AuthorityDecision, Verdict
 from blackbox.canonical import canonical_json, sha256_hex
@@ -1487,23 +1488,66 @@ def decide(harm: list[dict], suspicious: list[dict], static_findings: list[dict]
     return verdict, reasons, decision
 
 
+BASELINE_MIN_SECONDS = 60
+
+
+def _previous_observations(ecosystem: str, name: str, previous: str, kind: str, image_ref: str,
+                           cache_dir: Path | None, run_dir: Path, key_path: Path, remaining: int,
+                           test_packages: Path | None, static_source, sandbox_factory, rng, mcp_command: str | None,
+                           mcp_args: list[str] | None) -> dict[str, Any]:
+    """The previous version's observed signals under this run's image and rules: from the worker's cache, else from a run
+    of the previous version in a sandbox of its own (run_dir/baseline/, a full detonation under the classic rules whose
+    own verdict is kept there and never posted). {"entry": usable observations or None, "why": why not, "meta": the
+    releaseDiff block's baseline}."""
+    cache = baseline_mod.Cache(cache_dir) if cache_dir is not None else None
+    key = baseline_mod.Cache.key(ecosystem, name, previous, kind, image_ref)
+    entry = cache.get(key) if cache is not None and image_ref != QUARANTINE_IMAGE else None
+    if entry is not None:
+        meta = {"source": "cache", "image": image_ref, "runId": entry["runId"]}
+    else:
+        if remaining < BASELINE_MIN_SECONDS:
+            return {"entry": None, "meta": None,
+                    "why": "the time budget was spent before the previous version could be run"}
+        try:
+            result = detonate(ecosystem, name, previous, key_path, run_dir / "baseline", previous=None,
+                              seconds=remaining, test_packages=test_packages, keep_home=False,
+                              static_source=static_source if test_packages is None else None,
+                              sandbox_factory=sandbox_factory, rng=rng, kind=kind, mcp_command=mcp_command,
+                              mcp_args=mcp_args, baseline_cache=cache_dir, _baseline_of=previous)
+        except Exception as exc:  # the comparison is optional; the verdict stands without it
+            return {"entry": None, "meta": None,
+                    "why": f"the previous version could not be run ({type(exc).__name__})"}
+        if result.outcome.get("image") != image_ref:
+            return {"entry": None, "meta": None, "why": "the previous version ran on another sandbox image"}
+        entry = baseline_mod.entry_from_run(key, result.outcome)
+        meta = {"source": "sandbox_run", "image": image_ref, "runId": result.run_dir.name}
+    why = baseline_mod.usable(entry)
+    return {"entry": None if why else entry, "why": why, "meta": None if why else meta}
+
+
 def _decide_under(rules: str, harm: list[dict], suspicious: list[dict], static, completed: bool,
-                  incomplete: str | None, previous: str | None, ctx: EvalContext, tokens: dict[str, str]):
+                  incomplete: str | None, previous: str | None, signals: list[dict[str, Any]],
+                  prev_state: dict[str, Any], tokens: dict[str, str]):
     """(verdict, reasons, authority, static findings for the document, releaseDiff block or None) under one rule set."""
     findings, notes = release_diff.split_static(static.findings, static.demoted, rules)
     findings = [{"check": f["check"], "detail": clean_detail(f["detail"])} for f in findings]
     if rules == "classic":
         verdict, reasons, authority = decide(harm, suspicious, findings, completed, incomplete)
         return verdict, reasons, authority, findings, None
-    suspicious, runtime_notes = release_diff.demote_inert_self_modification(suspicious, ctx)
-    notes = notes + [{**n, "detail": str(_redact(n["detail"], tokens))} for n in runtime_notes]
+    entry = prev_state.get("entry") if previous else None
+    suspicious, standing, runtime_notes = release_diff.apply(suspicious, signals, previous, entry, REASON_LABEL)
+    notes = notes + runtime_notes
     verdict, reasons, authority = decide(harm, suspicious, findings, completed, incomplete)
-    comparison = release_diff.COMPARED if previous else release_diff.NO_PREVIOUS
-    why = None
-    if previous:
-        comparison, why = release_diff.NOT_POSSIBLE, "the previous version's observations were not collected"
-    block = release_diff.block(previous, comparison, why, [],
-                               [{"check": n["check"], "detail": clean_detail(n["detail"])} for n in notes])
+    if not previous:
+        comparison, why = release_diff.NO_PREVIOUS, None
+    elif entry is None:
+        comparison, why = release_diff.NOT_POSSIBLE, prev_state.get("why") or "the previous version's observations were not available"
+    else:
+        comparison, why = release_diff.COMPARED, None
+    block = release_diff.block(previous, comparison, clean_detail(why) if why else None,
+                               [{**s, "detail": clean_detail(s["detail"])} for s in standing],
+                               [{"check": n["check"], "detail": clean_detail(n["detail"])} for n in notes],
+                               prev_state.get("meta") if entry is not None else None)
     return verdict, reasons, authority, findings, block
 
 
@@ -1535,11 +1579,13 @@ def detonate(
     rules: str = release_diff.DEFAULT_RULES,
     shadow_rules: bool = False,
     baseline_cache: Path | None = None,
+    _baseline_of: str | None = None,
 ) -> DetonationResult:
     """Detonate one release and write its signed verdict. See the module docstring. `rules`: the rule set that decides
     (blackbox/release_diff.py); `shadow_rules`: also decide under the other one and record it in outcome.json only."""
     validate(ecosystem, name, version, previous, kind)
     release_diff.check_rules(rules)
+    given_static_source = static_source  # a baseline run of the previous version reads from the same source
     mcp_args = _check_mcp_options(kind, mcp_command, mcp_args)
     if sandbox_factory is None:
         check_architecture()
@@ -1752,7 +1798,20 @@ def detonate(
     harm = _results(scenario.harm, ctx, tokens)
     suspicious = _results(scenario.suspicious, ctx, tokens)
     completed = installed and incomplete is None
-    decided = {r: _decide_under(r, harm, suspicious, static, completed, incomplete, previous, ctx, tokens)
+    diffing = rules == "release-diff" or shadow_rules
+    signals = baseline_mod.current_signals(ctx, tokens) if (diffing or _baseline_of) else []
+    harm_fired = [r["predicate"] for r in harm if r["true"]]
+    if baseline_cache is not None and sandbox is not None and image_ref != QUARANTINE_IMAGE and (diffing or _baseline_of):
+        # this run's own signatures, for the next release's comparison (no planted value is stored)
+        baseline_mod.Cache(baseline_cache).put(baseline_mod.Cache.key(ecosystem, name, version, kind, image_ref),
+                                               run_dir.name, installed, harm_fired, signals)
+    prev_state: dict[str, Any] = {"entry": None, "why": None, "meta": None}
+    if previous and diffing and _baseline_of is None:
+        prev_state = _previous_observations(
+            ecosystem, name, previous, kind, image_ref, baseline_cache, run_dir, key_path,
+            int(started + seconds - time.time()), test_packages, given_static_source, sandbox_factory, rng, mcp_command,
+            mcp_args) if sandbox is not None else {"entry": None, "why": "this release was not run", "meta": None}
+    decided = {r: _decide_under(r, harm, suspicious, static, completed, incomplete, previous, signals, prev_state, tokens)
                for r in release_diff.RULES if r == rules or shadow_rules}
     verdict, reasons, authority, static_out, diff_block = decided[rules]
 
@@ -1863,7 +1922,11 @@ def detonate(
     (run_dir / "verdict.sig.json").write_bytes((json.dumps(signature, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     (run_dir / "verify_verdict.py").write_bytes(Path(verdict_mod.__file__).read_bytes().replace(b"\r\n", b"\n"))
     outcome = {**outcome_body, "run_id": run_dir.name, "kind": kind, "phases": [p.__dict__ for p in phases_run],
-               "ledger_head": final_record["hash"], "notes": _redact(static.notes + notes, tokens)}
+               "ledger_head": final_record["hash"], "notes": _redact(static.notes + notes, tokens), "image": image_ref}
+    if _baseline_of is not None or diffing:
+        outcome["baseline_signals"] = baseline_mod.stored_signals(signals)
+    if prev_state.get("why") or prev_state.get("meta"):
+        outcome["baseline"] = {"why": prev_state.get("why"), **(prev_state.get("meta") or {})}
     if mcp.get("summary") is not None:
         outcome["mcp"] = _redact(mcp["summary"], tokens)
     for other, (o_verdict, o_reasons, _, o_static, o_block) in decided.items():

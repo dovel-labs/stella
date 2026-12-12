@@ -551,3 +551,19 @@ def test_the_cli_passes_the_test_packages_to_the_worker(monkeypatch, tmp_path):
     code = cli.main(["quarantine-worker", "--darwin-url", "http://127.0.0.1:3951", "--key", str(tmp_path / "k"), "--once",
                      "--test-packages", str(FIXTURES)])
     assert code == 0 and seen["test_packages"] == FIXTURES
+
+
+def test_the_rule_sets_reach_the_detonation(darwin, key, tmp_path, monkeypatch):
+    monkeypatch.setenv(TOKEN_ENV, TOKEN)
+    Darwin.jobs = [dict(JOB)]
+    calls = []
+    run_worker(darwin, key, tmp_path / "out", once=True, detonate_fn=fake_detonate(calls), docker_check=lambda: True,
+               log=lambda m: None)
+    assert "rules" not in calls[0] and "shadow_rules" not in calls[0]  # classic, as before
+    Darwin.jobs = [dict(JOB)]
+    run_worker(darwin, key, tmp_path / "out", once=True, detonate_fn=fake_detonate(calls), docker_check=lambda: True,
+               log=lambda m: None, shadow_rules=True)
+    assert calls[1]["shadow_rules"] is True and calls[1]["baseline_cache"] == tmp_path / "out" / "baseline-cache"
+    with pytest.raises(ValueError):
+        run_worker(darwin, key, tmp_path / "out", once=True, detonate_fn=fake_detonate(calls),
+                   docker_check=lambda: True, log=lambda m: None, rules="lenient")

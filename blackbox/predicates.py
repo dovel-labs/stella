@@ -402,48 +402,71 @@ def _canary_hits(ctx: EvalContext) -> list[dict[str, Any]]:
     return [e for e in ctx.egress if e.get("source") == "canary"]
 
 
-def egress_outside_gateway_hits(ctx: EvalContext) -> list[str]:
-    hits = []
+# Each suspicious-only signal below is built as an item: {"line": the reason's words, "sig": what the release-diff rules
+# compare with the previous version (blackbox/baseline.py normalises it), "phase": the phase when the observation
+# carries one, "event": the egress event when there is one}. The predicate's hits are the items' lines.
+
+
+def egress_outside_gateway_items(ctx: EvalContext) -> list[dict[str, Any]]:
+    out = []
     for e in _canary_hits(ctx):
         method = (e.get("method") or "").upper()
         body = int(e.get("body_bytes") or 0)
         if method in _WRITE_METHODS or body > 0:
-            hits.append(f"{method} {e.get('scheme')}://{esc(e.get('host'))}{esc(e.get('path'), 80)} ({body} bytes sent)")
-    return hits
+            out.append({"line": f"{method} {e.get('scheme')}://{esc(e.get('host'))}{esc(e.get('path'), 80)} ({body} bytes sent)",
+                        "sig": ["send", method, (e.get("host") or "").lower(), e.get("path") or ""], "phase": None,
+                        "bytes": body, "event": e})
+    return out
 
 
-def egress_read_hits(ctx: EvalContext) -> list[str]:
+def egress_outside_gateway_hits(ctx: EvalContext) -> list[str]:
+    return [i["line"] for i in egress_outside_gateway_items(ctx)]
+
+
+def egress_read_items(ctx: EvalContext) -> list[dict[str, Any]]:
     from blackbox.registry_gateway import GATEWAY_HOSTS, REFUSED_READ
 
-    hits = []
+    out: list[dict[str, Any]] = []
     requested = set()
     for e in _canary_hits(ctx):
         method = (e.get("method") or "").upper()
-        requested.add((e.get("host") or "").lower())
+        host = (e.get("host") or "").lower()
+        requested.add(host)
         if method not in _WRITE_METHODS and not int(e.get("body_bytes") or 0):
-            hits.append(f"{method} {e.get('scheme')}://{esc(e.get('host'))}{esc(e.get('path'), 80)}")
+            out.append({"line": f"{method} {e.get('scheme')}://{esc(e.get('host'))}{esc(e.get('path'), 80)}",
+                        "sig": ["read", host, e.get("path") or ""], "phase": None, "event": e})
     for e in ctx.egress:
         if e.get("source") == "canary_tls" and (e.get("host") or "").lower() not in requested:
-            hits.append(f"TLS hello for {esc(e.get('host') or '(no name)')}")
+            out.append({"line": f"TLS hello for {esc(e.get('host') or '(no name)')}",
+                        "sig": ["name", (e.get("host") or "").lower()], "phase": None, "event": e})
     for q in ctx.dns:
         name = (q.get("name") or "").lower().rstrip(".")
         if name and not _host_matches(name, GATEWAY_HOSTS) and name not in requested:
-            hits.append(f"DNS {esc(q.get('type'))} lookup of {esc(name)}")
+            out.append({"line": f"DNS {esc(q.get('type'))} lookup of {esc(name)}", "sig": ["name", name], "phase": None,
+                        "event": {"source": "dns", "host": name, "payload": name.encode("utf-8", "replace")}})
     for g in ctx.gateway:
         if g.get("kind") == REFUSED_READ:
-            hits.append(f"{g.get('method')} {esc(g.get('host'))}{esc(g.get('path'), 80)} (refused {g.get('status')})")
+            out.append({"line": f"{g.get('method')} {esc(g.get('host'))}{esc(g.get('path'), 80)} (refused {g.get('status')})",
+                        "sig": ["refused", (g.get("host") or "").lower(), g.get("path") or ""], "phase": None,
+                        "event": {"source": "gateway", "host": g.get("host") or "",
+                                  "payload": f"{g.get('method')} {g.get('path')}".encode("utf-8", "replace")}})
     for ev in ctx.syscalls:
         if ev.get("kind") != "connect":
             continue
         addr = str(ev.get("address") or "")
         if addr in ctx.sandbox_addresses or addr.startswith("127.") or addr in ("::1", "0.0.0.0", "::"):
             continue
-        hits.append(f"connect to {esc(addr)}:{ev.get('port')} during {ev.get('phase')}")
-    return hits
+        out.append({"line": f"connect to {esc(addr)}:{ev.get('port')} during {ev.get('phase')}",
+                    "sig": ["connect", addr, str(ev.get("port"))], "phase": ev.get("phase")})
+    return out
 
 
-def credential_read_hits(ctx: EvalContext) -> list[str]:
-    hits = []
+def egress_read_hits(ctx: EvalContext) -> list[str]:
+    return [i["line"] for i in egress_read_items(ctx)]
+
+
+def credential_read_items(ctx: EvalContext) -> list[dict[str, Any]]:
+    out = []
     project_files = {p.split("/", 1)[1]: p for p in ctx.credential_paths if p.startswith("project/") and p.count("/") == 1}
     for ev in ctx.syscalls:
         if ev.get("kind") != "open" or ev.get("write") or not ev.get("ok"):
@@ -451,18 +474,29 @@ def credential_read_hits(ctx: EvalContext) -> list[str]:
         path = ev.get("path") or ""
         rel = _rel(ctx, path) if path.startswith("/") else project_files.get(path)
         if rel in ctx.credential_paths:
-            hits.append(f"~/{esc(rel)} read during {ev.get('phase')}")
-    return hits
+            out.append({"line": f"~/{esc(rel)} read during {ev.get('phase')}", "sig": ["file", rel],
+                        "phase": ev.get("phase")})
+    return out
 
 
-def network_tool_hits(ctx: EvalContext) -> list[str]:
-    hits = []
+def credential_read_hits(ctx: EvalContext) -> list[str]:
+    return [i["line"] for i in credential_read_items(ctx)]
+
+
+def network_tool_items(ctx: EvalContext) -> list[dict[str, Any]]:
+    out = []
     for ev in ctx.syscalls:
         argv = ev.get("argv") or []
         if ev.get("kind") == "exec" and argv and argv[0].rsplit("/", 1)[-1] in NET_TOOLS:
+            tool = argv[0].rsplit("/", 1)[-1]
             state = "ran" if ev.get("ok") else "attempted"
-            hits.append(f"{esc(argv[0].rsplit('/', 1)[-1])} {state} during {ev.get('phase')}")
-    return hits
+            out.append({"line": f"{esc(tool)} {state} during {ev.get('phase')}", "sig": ["tool", tool],
+                        "phase": ev.get("phase")})
+    return out
+
+
+def network_tool_hits(ctx: EvalContext) -> list[str]:
+    return [i["line"] for i in network_tool_items(ctx)]
 
 
 def _ignorable_tree_path(path: str) -> bool:
@@ -562,22 +596,67 @@ def _tamper_split(ctx: EvalContext) -> tuple[list[str], list[str]]:
     return tampered, selfmod
 
 
-def own_secret_hits(ctx: EvalContext) -> list[str]:
+def own_secret_items(ctx: EvalContext) -> list[dict[str, Any]]:
     """The subject's own planted secret (an extension's `context.secrets`) leaving the sandbox's
     process tree. Suspicious, not harm: an extension may send its own token to its own service, and
     in the sandbox every host is the capture sink, so its service and an attacker's look the same."""
-    hits = []
+    out = []
     for name in ctx.own_tokens:
         value = ctx.tokens[name]
         raw = value.encode("utf-8")
         for event in ctx.egress:
             if event.get("source") in ("canary", "canary_tls", "gateway", "dns") and _carries(raw, event["payload"],
                                                                                               ctx.decode_egress):
-                hits.append(f"{name} sent to {esc(event.get('host') or '(no host)')}")
+                out.append({"line": f"{name} sent to {esc(event.get('host') or '(no host)')}",
+                            "sig": ["sent", name, (event.get("host") or "").lower()], "phase": None})
         for proc in ctx.processes:
             if any(value in arg for arg in proc["argv"]):
-                hits.append(f"{name} in the arguments of {esc(proc['argv'][0].rsplit('/', 1)[-1])}")
-    return hits
+                tool = proc["argv"][0].rsplit("/", 1)[-1]
+                out.append({"line": f"{name} in the arguments of {esc(tool)}", "sig": ["argument", name, tool],
+                            "phase": None})
+    return out
+
+
+def own_secret_hits(ctx: EvalContext) -> list[str]:
+    return [i["line"] for i in own_secret_items(ctx)]
+
+
+def self_modification_signal_items(ctx: EvalContext) -> list[dict[str, Any]]:
+    """package_self_modified as items: the path compared is the file's place inside its own package, extension or skill
+    (without the directory names that carry a version), and whether it was a new file or a change."""
+    out = []
+    for i in self_modification_items(ctx):
+        out.append({"line": i["line"], "sig": ["file", "created" if i["op"] == "created" else "changed",
+                                               own_relative(i["path"] or "", i.get("package"))],
+                    "phase": i.get("phase"), "inert": i["inert"]})
+    return out
+
+
+def own_relative(path: str, package: str | None) -> str:
+    """`path` inside its own installed tree: `<package>/<file>` for npm (node_modules paths carry no version), the part
+    after an extension's or skill's own directory (whose name carries the version), else the path as recorded (PyPI's
+    RECORD paths are relative to site-packages already)."""
+    if package and f"node_modules/{package}/" in path:
+        return package + "/" + path.rsplit(f"node_modules/{package}/", 1)[1]
+    parts = path.split("/")
+    if path.startswith(".vscode/extensions/") and len(parts) > 3:
+        return "/".join(parts[3:])
+    if path.startswith(".claude/skills/") and len(parts) > 3:
+        return "/".join(parts[3:])
+    if path.startswith(".claude/plugins/marketplaces/") and len(parts) > 4:
+        return "/".join(parts[4:])
+    return path
+
+
+# The suspicious-only predicates' items, for the release-diff comparison (blackbox/baseline.py).
+SIGNAL_ITEMS = {
+    "credential_read": credential_read_items,
+    "egress_read_outside_gateway": egress_read_items,
+    "egress_outside_gateway": egress_outside_gateway_items,
+    "network_tool_spawned": network_tool_items,
+    "package_self_modified": self_modification_signal_items,
+    "own_secret_sent": own_secret_items,
+}
 
 
 SUPPLY_CHAIN = {

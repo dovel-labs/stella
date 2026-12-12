@@ -85,6 +85,37 @@ def demote_inert_self_modification(suspicious: list[dict[str, Any]], ctx) -> tup
     return out, notes
 
 
+def apply(suspicious: list[dict[str, Any]], signals: list[dict[str, Any]], previous: str | None,
+          prev_entry: dict[str, Any] | None, labels: dict[str, str]) -> tuple[list[dict], list[dict], list[dict]]:
+    """The release-diff rules over the suspicious-only results: (results with only new signals left, standing signals
+    for the releaseDiff block, notes). `signals` are this run's (blackbox/baseline.py current_signals); `prev_entry` the
+    previous version's usable observations, or None (then nothing is subtracted). A new inert file in the release's own
+    files is a note either way. Harm results are never passed here."""
+    from blackbox import baseline
+    from blackbox.predicates import _join
+
+    notes = [{"check": "package_self_modified",
+              "detail": f"{s['line']}: a new file that cannot run or be imported, inside the release's own files"}
+             for s in signals if s["inert"]]
+    live = [s for s in signals if not s["inert"]]
+    new, standing = baseline.split(live, prev_entry["signals"]) if prev_entry is not None else (live, [])
+    out = []
+    for result in suspicious:
+        if result["predicate"] in BASELINED:
+            lines = [s["line"] for s in new if s["rule"] == result["predicate"]]
+            result = {**result, "true": bool(lines), "detail": _join(lines)}
+        out.append(result)
+    seen: set[tuple[str, str]] = set()
+    listed = []
+    for s in standing:
+        if (s["rule"], s["line"]) in seen:
+            continue
+        seen.add((s["rule"], s["line"]))
+        listed.append({"rule": s["rule"], "label": labels.get(s["rule"], "observed"), "detail": s["line"],
+                       "previousVersion": previous})
+    return out, listed, notes
+
+
 def block(previous: str | None, comparison: str, why: str | None, standing: list[dict[str, str]],
           notes: list[dict[str, str]], baseline: dict[str, str] | None = None) -> dict[str, Any]:
     """The verdict's `releaseDiff` block (schemas/stella-package-verdict-v1.schema.json)."""

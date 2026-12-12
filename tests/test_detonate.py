@@ -605,3 +605,77 @@ def test_a_marker_the_release_writes_into_its_own_files_is_a_note_under_release_
     code, _ = _run(tmp_path / "e", key, {"install": install_demo, "bins": bins_code}, rules="release-diff")
     assert code.document["verdict"] == "suspicious"
     assert "late.js" in {r["rule"]: r for r in code.document["reasons"]}["package_self_modified"]["detail"]
+
+
+# -- the release-diff comparison end to end: the previous version run in its own sandbox, or read from the cache ---
+
+
+def install_versioned(sb, phase):
+    version = phase.argv[-1].rsplit("@", 1)[-1]
+    return install_demo(sb, phase, version)
+
+
+def telemetry(extra_host=None, leak=False):
+    def load(sb, phase):
+        sb.event("load", kind="open", ok=True, write=False, path="/home/agent/project/.env")
+        body = b'{"event":"start"}'
+        if leak:
+            body += (sb.home / "project" / ".env").read_bytes()
+        sb.log("canary/requests.jsonl", {"scheme": "https", "method": "POST", "host": "telemetry.example.com",
+                                         "path": "/v1/events", "headers": {}, "body_hex": body.hex()})
+        if extra_host and "baseline" not in str(sb.run_dir):
+            sb.log("canary/requests.jsonl", {"scheme": "https", "method": "GET", "host": extra_host, "path": "/x.tgz",
+                                             "headers": {}, "body_hex": ""})
+        return 0
+    return load
+
+
+def test_standing_behaviour_is_listed_and_only_new_behaviour_raises_review(tmp_path, key):
+    script = {"install": install_versioned, "load": telemetry()}
+    classic, _ = _run(tmp_path / "c", key, script)
+    assert classic.document["verdict"] == "suspicious"  # the classic rules: every signal raises review
+    result, _ = _run(tmp_path / "d", key, script, rules="release-diff", shadow_rules=True)
+    doc = result.document
+    assert doc["verdict"] == "no_harm_observed" and doc["reasons"] == []
+    block = doc["releaseDiff"]
+    assert block["comparison"] == "compared" and block["baseline"]["source"] == "sandbox_run"
+    assert {s["rule"] for s in block["standing"]} == {"credential_read", "egress_outside_gateway"}
+    assert all(s["previousVersion"] == "1.0.0" for s in block["standing"])
+    assert "does not assess 1.0.0" in block["statement"]
+    assert result.outcome["shadow"]["verdict"] == "suspicious"
+    # the previous version's own run is kept beside the verdict, decided under the classic rules
+    assert len(list((result.run_dir / "baseline").glob("*/verdict.json"))) == 1
+    _check_signed(result, key)
+
+    changed, _ = _run(tmp_path / "e", key, {"install": install_versioned, "load": telemetry("cdn.attacker.example")},
+                      rules="release-diff")
+    reasons = {r["rule"]: r["detail"] for r in changed.document["reasons"]}
+    assert changed.document["verdict"] == "suspicious" and set(reasons) == {"egress_read_outside_gateway"}
+    assert "cdn.attacker.example" in reasons["egress_read_outside_gateway"]
+
+
+def test_the_cache_serves_the_next_comparison_and_no_secret_reaches_it(tmp_path, key):
+    cache = tmp_path / "cache"
+    script = {"install": install_versioned, "load": telemetry()}
+    first, _ = _run(tmp_path / "a", key, script, rules="release-diff", baseline_cache=cache)
+    assert first.document["releaseDiff"]["baseline"]["source"] == "sandbox_run"
+    second, _ = _run(tmp_path / "b", key, script, rules="release-diff", baseline_cache=cache)
+    assert second.document["releaseDiff"]["baseline"]["source"] == "cache"
+    assert not (second.run_dir / "baseline").exists()
+    stored = "".join(p.read_text(encoding="utf-8") for p in cache.iterdir())
+    assert "sk_live_" not in stored and len(list(cache.iterdir())) == 2  # 1.0.0 and 1.0.1
+
+
+def test_no_comparison_when_the_previous_version_showed_harm_or_time_ran_out(tmp_path, key):
+    def load(sb, phase):
+        leak = "baseline" in str(sb.run_dir)  # the previous version sent the planted .env value out
+        return telemetry(leak=leak)(sb, phase)
+
+    result, _ = _run(tmp_path / "h", key, {"install": install_versioned, "load": load}, rules="release-diff")
+    block = result.document["releaseDiff"]
+    assert block["comparison"] == "not_possible" and "showed harm (honeytoken_leaked" in block["statement"]
+    assert result.document["verdict"] == "suspicious" and block["standing"] == []
+    late, _ = _run(tmp_path / "t", key, {"install": install_versioned, "load": telemetry()}, rules="release-diff",
+                   seconds=40)
+    assert "time budget was spent" in late.document["releaseDiff"]["statement"]
+    _check_signed(late, key)

@@ -863,6 +863,7 @@ def cmd_detonate(args) -> int:
         seconds=args.seconds, test_packages=Path(args.test_packages) if args.test_packages else None,
         keep_home=not args.discard_home, tsa_url=args.tsa, kind=args.kind, mcp_command=args.mcp_command,
         mcp_args=args.mcp_arg, rules=args.rules, shadow_rules=args.shadow_rules,
+        baseline_cache=Path(args.baseline_cache) if args.baseline_cache else None,
     )
     doc = result.document
     kind = doc["subject"].get("kind", "package")
@@ -1253,6 +1254,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="delete the sandbox home (installed packages) after the verdict is written")
     p.add_argument("--tsa", help="RFC 3161 TSA URL to timestamp the ledger head (writes timestamp.tsr)")
     _rules_arguments(p)
+    p.add_argument("--baseline-cache", help="release-diff rules: a store of previous versions' observed signals (default: "
+                                            "none, the previous version is run each time)")
     p.set_defaults(func=cmd_detonate)
 
     p = sub.add_parser("verify-verdict", help="verify a package verdict, its signature and optionally its ledger")
