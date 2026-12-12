@@ -310,6 +310,25 @@ both and records the other rule set's verdict in the run's `outcome.json` (`shad
 posted, so the two can be compared on production jobs before the new one decides
 (`blackbox/release_diff.py`).
 
+**The shadow changes nothing that is signed or posted.** With `--rules classic --shadow-rules` the classic
+verdict is decided from the release's own run first, and the verdict, its signature, the ledger and a
+first `outcome.json` (`shadow: {"status": "pending"}`) are written before any release-diff work starts. The
+worker posts that verdict, then runs the release-diff work: reading the registry's release history,
+choosing the base, running it in a second sandbox, reading the first-seen record, the static comparison,
+the decision under both policies and the cache write. Each step is guarded; a failure is recorded in
+`outcome.json` under `shadow.errors` as the step and the exception's class (no message, no traceback) and
+nothing propagates, then `outcome.json` is rewritten whole through a temporary file and a rename (a failed
+rewrite leaves the first one). The signed document is the same byte for byte with and without
+`--shadow-rules`, and the job's `completed` state does not depend on it (`tests/test_shadow_inert.py`).
+
+**When the release-diff rules decide**, a failure choosing or running the base makes the comparison not
+possible: nothing is subtracted and the statement says so ("running the comparison base failed with
+..."). A failure in the release-diff decision itself (reading this run's signals, the first-seen record,
+the static comparison, the decision) falls back to the classic decision, and the `releaseDiff` block says
+"the release-diff rules met an error while ..., so the classic rules decided this verdict". After any
+failure, a release-diff verdict less strict than the classic one is replaced by the classic one.
+`outcome.json` records `release_diff_errors` and `classic_fallback`.
+
 **The comparison base.** It is not the job's `previousVersion` (the registry's release immediately before
 this one, which keeps its meaning for the classic rules and for reporting what changed since the last
 release). It is, in order:
@@ -353,11 +372,25 @@ is a note ("... (a change since 2.38.3; 2.38.0 already had it)").
 rules identifier, holding signatures and byte counts, the release's own verdict, which of its signatures
 were reasons in that verdict, its publish time and its MCP text digests; no planted value and no package
 text); on a miss it runs the base version in a sandbox of its own, a full detonation under the classic rules
-kept under `<run>/baseline/` and never posted. Every run under these rules stores its own record, so later
+under `<run>/baseline/` and never posted. Once the comparison is made, that folder keeps only the base's
+`outcome.json` (its signals, verdict and ledger head), `verdict.json` and `verdict.sig.json` (about 8 KB);
+its ledger, traces, phase output and gateway and sink logs (about 1.3 MB on average) are removed. A base
+run never lists a previous version's MCP tools. Every run under these rules stores its own record, so later
 releases usually read the cache. A run of the base roughly doubles a detonation (25 to 35 s for a small
-package, a few minutes for an MCP server), within the same time budget; with less than 60 s left it is not
-attempted. During the shadow period a run's stored verdict is its release-diff verdict, the one these rules
-would have posted.
+package, a few minutes for an MCP server). It starts only after the release's own phases are done and gets
+what is left of the same `--seconds` budget, never more (the second candidate what the first left); with
+less than 60 s left it is not attempted. In the shadow it runs after the verdict is posted, so it delays
+neither the verdict nor the lease. During the shadow period a run's stored verdict is its release-diff
+verdict, the one these rules would have posted.
+
+**The cache file.** Each entry's file name is the SHA-256 of its whole key, so no package name or version
+(with `/`, `@`, `..` or any length) chooses a path, and the key is stored in the entry and compared on
+read, so another image or rules identifier never reads it. Writes go through a temporary file and a
+rename. An entry that is truncated, malformed or of the wrong shape is a miss, and the base run that
+follows replaces it. A first-seen record that is damaged is not read as empty (that would let signatures
+the worker saw appear stand under `approval`): it is moved aside to `.corrupt`, the release is decided
+without the release-diff rules (classic fallback, or a shadow error), and the next release starts a new
+record, as after deleting the cache.
 
 **Signals the worker saw appear (`--first-seen-policy`).** The cache also keeps, per package, the release
 in which the worker saw each signature first raise review. Two policies decide what that means, and both
@@ -520,6 +553,12 @@ worker removes those whose process is gone: left alone, they used up Docker's ad
 detonation after failed. `--once` handles at most one job; `--loop` keeps claiming, waiting
 `--poll-seconds` when there is nothing to do.
 
+A `--loop` worker drains on the first SIGTERM or SIGINT: it logs `draining: finishing the current job,
+then stopping`, finishes the job under way (detonation, posted verdict, `outcome.json`, the shadow work),
+claims nothing more and exits 0, so stopping it does not cost the job one of its attempts. A second signal
+interrupts as before, with the detonation's cleanup. `--once` keeps the default behaviour. On Windows only
+Ctrl-C (SIGINT) reaches the worker; the drain works the same way there.
+
 `--test-packages DIR` is the worker's test mode, for a drill of the whole quarantine (Darwin's monitor,
 its verdict checks and what a malicious verdict does) on one machine. Each job is detonated as
 `stella detonate --test-packages DIR` detonates it: the subject is served from the local test registry,
@@ -551,7 +590,7 @@ passes it to the detonation as the job carries it, and an invalid one never fail
 
 `--rules classic|release-diff` picks the rule set that decides (classic by default), `--shadow-rules`
 also decides under the other one and keeps it in each run's `outcome.json` (`shadow`), never signed or
-posted, `--baseline-age-days N` (default 14) is the minimum age of the comparison base,
+posted (with classic deciding, the worker posts the verdict before the release-diff work runs; section 4a), `--baseline-age-days N` (default 14) is the minimum age of the comparison base,
 `--first-seen-policy age|approval` (default `age`) decides how a signature the worker saw appear becomes
 standing (both are recorded), and `--baseline-cache DIR` (default `<out>/baseline-cache`) is where releases'
 records are kept (section 4a). The cache holds no planted value and no package text; deleting it loses
@@ -609,13 +648,31 @@ consumer's verifier must accept them first.
    ExecStart=/home/stella/stella-venv/bin/stella quarantine-worker --darwin-url https://<darwin cloud> --key /home/stella/stella-keys/verdict --out /home/stella/quarantine --loop
    Restart=always
    RestartSec=30
+   # stop = drain: the signal goes to the worker only, which finishes the job under way
+   KillSignal=SIGTERM
+   KillMode=mixed
+   TimeoutStopSec=1500
 
    [Install]
    WantedBy=multi-user.target
    ```
-8. **Disk.** Every run keeps its record under `--out` (ledger, strace files, logs). The verdict, signature
-   and gzipped ledger are posted to Darwin; prune local records on a schedule that suits your
-   retention.
+   `systemctl stop` then drains (section 6). `KillMode=mixed` sends the stop signal to the worker alone:
+   with the default `control-group` it also reaches the `docker run` clients of the phase under way, which
+   pass it to the container and cut the phase short. `TimeoutStopSec` must cover the detonation budget and
+   the post (`--seconds` 1200, the 60 s grace and the delivery retries: 1500 s); after it systemd sends
+   SIGKILL, and the next start sweeps what that left. To stop at once, send a second signal:
+   `systemctl kill --signal=SIGTERM stella-quarantine-worker` while it drains (a second `systemctl stop`
+   sends nothing more).
+8. **Disk.** Every run keeps its record under `--out`. Measured over 4,306 runs on a worker host: a run
+   folder is 0.45 MB at the median and 1.3 MB on average once the previous release's install is no longer
+   kept (strace files about 0.9 MB, the ledger 0.15 MB, gateway logs 0.06 MB, the verifier copy 21 KB,
+   verdict and outcome about 7 KB), so about 1.3 GB per 1,000 jobs. Until 2026-12-12 an MCP server's run
+   also kept `<run>/previous/home`, the previous release installed only to list its tools (200 to 600 MB
+   each); it is now removed on every path, and `previous/` keeps the listing and phase output (a few
+   KB to tens of KB). Under the release-diff rules or the shadow, a base run adds about 8 KB to the release's
+   folder (`<run>/baseline/`, at most two per release) and the cache one entry of 1 to 5 KB per release
+   plus one first-seen file per package. The verdict, signature and gzipped ledger are posted to Darwin;
+   prune local records on a schedule that suits your retention.
 9. **No idle reclamation.** A worker waits most of the time. Free tiers that stop idle instances (Oracle
    Always Free stops instances under 20% CPU at the 95th percentile over 7 days) will stop it between
    jobs; use a plan without that rule.
