@@ -20,7 +20,9 @@ failed runs), and every job goes through `blackbox.detonate.detonate`. A run tha
 verdict (including `not_run`) posts the verdict; a crash before any verdict existed posts `fail`. It
 refuses to start when Darwin lists the keys it pins and this worker's key is not among them: every
 verdict it signed would be refused. A verdict that cannot be delivered (Darwin unreachable, or
-answering 429 or 5xx) is sent again a few times; Darwin unreachable never stops a `--loop` worker.
+answering 429 or 5xx) is sent again a few times; Darwin unreachable never stops a `--loop` worker. A `--loop` worker
+drains on the first SIGTERM or SIGINT (the job under way is finished and posted, nothing more is claimed, exit 0); a
+second signal interrupts it (Drain).
 
 Test mode (`--test-packages DIR`, for a drill of the whole quarantine): each job is detonated as `stella detonate
 --test-packages DIR` detonates it, served from the local test registry, and only a job naming a release DIR holds (a
@@ -294,6 +296,66 @@ def process_job(client: DarwinClient, job: dict[str, Any], key_path: Path, out_d
     return f"job {job_id}: {result.document['verdict']} posted ({result.run_dir.name})"
 
 
+class Drain:
+    """Stopping a `--loop` worker without costing a job. The first SIGTERM or SIGINT asks it to drain: the job under way
+    is finished (detonated, posted, its outcome written), nothing more is claimed, and the worker exits 0. A second one
+    interrupts as before (KeyboardInterrupt for SIGINT, SystemExit for SIGTERM), so the detonation's own cleanup runs."""
+
+    SIGNALS = ("SIGTERM", "SIGINT")
+
+    def __init__(self, log: Callable[[str], None]):
+        self.log = log
+        self.requested = False
+        self._previous: dict[int, Any] = {}
+
+    def handle(self, signum: int, frame: Any = None) -> None:
+        import signal
+
+        if self.requested:
+            if signum == getattr(signal, "SIGINT", None):
+                raise KeyboardInterrupt
+            raise SystemExit(128 + int(signum))
+        self.requested = True
+        self.log("draining: finishing the current job, then stopping")
+
+    def install(self) -> bool:
+        """Take over SIGTERM and SIGINT, where this platform and thread allow it (Python handles signals in the main
+        thread only; Windows delivers SIGTERM only when the process raises it itself). Returns whether any was taken."""
+        import signal
+        import threading
+
+        if threading.current_thread() is not threading.main_thread():
+            return False
+        for name in self.SIGNALS:
+            num = getattr(signal, name, None)
+            if num is None:
+                continue
+            try:
+                self._previous[num] = signal.signal(num, self.handle)
+            except (ValueError, OSError, RuntimeError):
+                continue
+        return bool(self._previous)
+
+    def restore(self) -> None:
+        import signal
+
+        for num, handler in self._previous.items():
+            try:
+                signal.signal(num, handler)
+            except (ValueError, OSError, RuntimeError, TypeError):
+                pass
+        self._previous = {}
+
+    def nap(self, seconds: float, sleep: Callable[[float], None]) -> None:
+        """Wait up to `seconds`, ending early when a drain is asked for (a signal does not cut time.sleep short)."""
+        if sleep is not time.sleep:
+            sleep(seconds)
+            return
+        end = time.monotonic() + seconds
+        while not self.requested and time.monotonic() < end:
+            time.sleep(min(1.0, max(0.0, end - time.monotonic())))
+
+
 def run_worker(darwin_url: str, key_path: Path, out_dir: Path, once: bool, worker: str | None = None,
                poll_seconds: int = 30, seconds: int | None = None, detonate_fn: Callable[..., Any] | None = None,
                docker_check: Callable[[], bool] | None = None, max_jobs: int | None = None,
@@ -301,10 +363,12 @@ def run_worker(darwin_url: str, key_path: Path, out_dir: Path, once: bool, worke
                log: Callable[[str], None] | None = None, sleep: Callable[[float], None] = time.sleep,
                test_packages: Path | None = None, sweep: Callable[[], list[str]] | None = None,
                rules: str = "classic", shadow_rules: bool = False, baseline_cache: Path | None = None,
-               baseline_age_days: int = 14, first_seen_policy: str = "age", retry_hints: bool = False) -> int:
+               baseline_age_days: int = 14, first_seen_policy: str = "age", retry_hints: bool = False,
+               drain: Drain | None = None) -> int:
     """Claim and detonate until there is nothing to do (`once`: at most one job) or forever (loop). `test_packages`:
     test mode (the module docstring). `sweep`: what removes the sandboxes killed processes left (default: the docker
-    runtime's sweep_orphans when detonating for real), before every claim."""
+    runtime's sweep_orphans when detonating for real), before every claim. A loop drains on the first SIGTERM or SIGINT
+    (Drain); `--once` keeps the signals' default behaviour."""
     from blackbox import detonate as det
     from blackbox import keys as keys_mod
     from blackbox.docker_runtime import docker_available, sweep_orphans
@@ -369,14 +433,46 @@ def run_worker(darwin_url: str, key_path: Path, out_dir: Path, once: bool, worke
 
         rule_options["retry_hints"] = True
         rules_id = baseline_mod.rules_digest()
+    if once:
+        return _loop(client, worker, key_path, out_dir, seconds, detonate_fn, docker_ok, sweep, once, max_jobs,
+                     poll_seconds, log, sleep, test_packages, rule_options, rules_id, det, None)
+    drain = drain or Drain(log)
+    installed = drain.install()
+    try:
+        return _loop(client, worker, key_path, out_dir, seconds, detonate_fn, docker_ok, sweep, once, max_jobs,
+                     poll_seconds, log, sleep, test_packages, rule_options, rules_id, det, drain)
+    finally:
+        if installed:
+            drain.restore()
+
+
+def _loop(client: DarwinClient, worker: str, key_path: Path, out_dir: Path, seconds: int, detonate_fn, docker_ok, sweep,
+          once: bool, max_jobs: int | None, poll_seconds: int, log: Callable[[str], None],
+          sleep: Callable[[float], None], test_packages: Path | None, rule_options: dict[str, Any],
+          rules_id: str | None, det, drain: Drain | None) -> int:
     done = 0
     backoff = poll_seconds
+
+    def stopping() -> bool:
+        if drain is not None and drain.requested:
+            log(f"drained: stopping after {done} job(s)")
+            return True
+        return False
+
+    def nap(seconds_: float) -> None:
+        if drain is None:
+            sleep(seconds_)
+        else:
+            drain.nap(seconds_, sleep)
+
     while True:
+        if stopping():
+            return done
         # Docker gone since the last job (the daemon stopped, the socket lost): claim nothing until it is back, or every
         # job claimed meanwhile would end as a run that failed for want of the sandbox.
         if not once and not docker_ok():
             log(f"docker is not available; claiming nothing, checking again in {backoff} s")
-            sleep(backoff)
+            nap(backoff)
             backoff = min(backoff * 2, 600)
             continue
         try:
@@ -393,7 +489,7 @@ def run_worker(darwin_url: str, key_path: Path, out_dir: Path, once: bool, worke
             if once:
                 raise WorkerError(str(exc)) from exc
             log(f"claim failed ({exc}); retrying in {backoff} s")
-            sleep(backoff)
+            nap(backoff)
             backoff = min(backoff * 2, 600)
             continue
         backoff = poll_seconds
@@ -401,10 +497,10 @@ def run_worker(darwin_url: str, key_path: Path, out_dir: Path, once: bool, worke
             if once:
                 log("nothing to do")
                 return done
-            sleep(poll_seconds)
+            nap(poll_seconds)
             continue
         log(process_job(client, job, Path(key_path), Path(out_dir), seconds, detonate_fn, log, sleep, test_packages,
                         rule_options))
         done += 1
-        if once or (max_jobs is not None and done >= max_jobs):
+        if once or (max_jobs is not None and done >= max_jobs) or stopping():
             return done
