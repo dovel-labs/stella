@@ -169,9 +169,17 @@ def test_archive_reading_is_bounded_and_skips_traversal(monkeypatch):
     data = tgz({"ok.js": "1", "../escape.js": "2", "big.bin": b"x" * 50})
     files = ps.read_archive(data, "p.tgz", strip_first=True)
     assert set(files) == {"ok.js", "big.bin"}
-    monkeypatch.setattr(ps, "MAX_MEMBER_SIZE", 10)
-    with pytest.raises(StaticError):
-        ps.read_archive(data, "p.tgz", strip_first=True)
+    # a member over the scan size is read in its first bytes and counted, never refused
+    monkeypatch.setattr(ps, "MAX_SCAN_FILE", 10)
+    report = ps.ArchiveReport()
+    files = ps.read_archive(data, "p.tgz", strip_first=True, report=report)
+    assert files["big.bin"] == b"x" * 10 and report.partial == 1 and report.stopped is None
+    assert "scanned in their first" in report.note("the tarball")
+    # walking a tar past the declared bound stops the reading and says so
+    monkeypatch.setattr(ps, "MAX_DECLARED_TOTAL", 20)
+    report = ps.ArchiveReport()
+    files = ps.read_archive(data, "p.tgz", strip_first=True, report=report)
+    assert "big.bin" not in files and report.stopped and "were not read" in report.note("the tarball")
 
 
 def test_signal_scans_are_linear():

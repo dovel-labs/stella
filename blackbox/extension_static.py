@@ -70,9 +70,10 @@ def source() -> ps.AllowlistSource:
 # -- reading a .vsix ----------------------------------------------------------------------------
 
 
-def vsix_files(data: bytes) -> dict[str, bytes]:
-    """{path under extension/: first bytes} for the members of a .vsix (read in memory, bounded)."""
-    members = ps.read_archive(data, "extension.zip", strip_first=False)
+def vsix_files(data: bytes, report: ps.ArchiveReport | None = None) -> dict[str, bytes]:
+    """{path under extension/: first bytes} for the members of a .vsix (read in memory, within the bounds
+    package_static.ArchiveReport describes; what was left out is counted in `report`)."""
+    members = ps.read_archive(data, "extension.zip", strip_first=False, report=report)
     return {p[len("extension/"):]: b for p, b in members.items() if p.startswith("extension/") and len(p) > 10}
 
 
@@ -238,11 +239,16 @@ def _fetch(src, ecosystem: str, release: dict, filename: str, result: StaticResu
     url = release.get("download")
     if not isinstance(url, str):
         result.notes.append(f"the gallery gives no download URL for {label}")
+        if subject:
+            result.unavailable = "the gallery gives no download URL for the .vsix"
         return None
     try:
         data = src.bytes(url)
     except StaticError as exc:
         result.notes.append(f"the .vsix of {label} could not be fetched ({esc(exc)})")
+        if subject:
+            result.unavailable = (f"the .vsix is larger than the {ps.MAX_ARTIFACT // (1024 * 1024)} MB the worker fetches"
+                                  if "inspection limit" in str(exc) else f"the .vsix could not be fetched ({ps.words(exc)})")
         return None
     digest = hashlib.sha256(data).hexdigest()
     published = release.get("sha256")
@@ -291,19 +297,24 @@ def check(ecosystem: str, name: str, version: str, previous: str | None, src=Non
     data = _fetch(src, ecosystem, cur, filename, result, True, job_artifacts)
     if data is None:
         return result
+    report = ps.ArchiveReport()
     try:
-        files = vsix_files(data)
+        files = vsix_files(data, report)
     except (StaticError, zipfile.BadZipFile, OSError, EOFError) as exc:
         result.notes.append(f"the .vsix could not be read ({esc(exc)})")
+        result.unavailable = f"the .vsix was fetched but could not be read as an archive ({ps.words(exc)})"
         result.found = False
         return result
+    if report.note("the .vsix"):
+        # the static checks saw part of it; the artifact itself is intact (its hash was checked), so it still runs
+        result.notes.append(report.note("the .vsix"))
     result.payload = data
     prev_files = None
     if prev is not None:
         prev_data = _fetch(src, ecosystem, prev, vsix_filename(publisher, extension, previous, prev.get("platform")), result,
                            False, None)
         try:
-            prev_files = vsix_files(prev_data) if prev_data is not None else None
+            prev_files = vsix_files(prev_data, ps.ArchiveReport()) if prev_data is not None else None
         except (StaticError, zipfile.BadZipFile, OSError, EOFError) as exc:
             result.notes.append(f"the previous .vsix could not be read ({esc(exc)})")
     cur_m = manifest(files)

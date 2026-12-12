@@ -200,38 +200,109 @@ def _member_path(name: str, strip_first: bool) -> str | None:
     return "/".join(parts)
 
 
-def read_archive(data: bytes, filename: str, strip_first: bool) -> dict[str, bytes]:
-    """{member path: first MAX_SCAN_FILE bytes} for the regular files of a .tgz/.tar.gz/.zip/.whl."""
+@dataclass
+class ArchiveReport:
+    """What `read_archive` left out of an archive, so a verdict can say which part of the static inspection was not done.
+
+    Every member is read in its first MAX_SCAN_FILE bytes at most. The work is bounded three ways, so a decompression bomb
+    cannot exhaust the worker: at most MAX_MEMBERS members, at most MAX_SCAN_TOTAL decompressed bytes read in all, and for
+    a tar archive (read in order, so reaching a member means decompressing everything before it) at most
+    MAX_DECLARED_TOTAL bytes of declared member sizes walked through. A zip is read by its central directory, so a member
+    that is not read costs nothing. Reaching a bound stops the reading; it is reported, not raised."""
+    members: int = 0  # regular files listed
+    read: int = 0  # regular files whose first bytes were read
+    partial: int = 0  # read, but larger than MAX_SCAN_FILE: only their first bytes were scanned
+    largest: int = 0  # the largest member's declared size
+    unread: int = 0  # regular files not read at all, because a bound was reached
+    stopped: str | None = None  # which bound stopped the reading
+
+    def note(self, label: str) -> str | None:
+        """One sentence for the verdict's limitations, or None when the archive was read whole."""
+        parts = []
+        if self.stopped:
+            parts.append(f"the files after the first {self.members} were not read, because {self.stopped}")
+        if self.partial:
+            parts.append(f"{self.partial} files larger than {_size(MAX_SCAN_FILE)} were scanned in their first "
+                         f"{_size(MAX_SCAN_FILE)} only (the largest is {_size(self.largest)})")
+        if not parts:
+            return None
+        return f"in {label}, " + "; ".join(parts)
+
+
+MAX_SCAN_TOTAL = 512 * 1024 * 1024
+
+
+def words(exc: Exception, limit: int = 200) -> str:
+    """An error in Stella's words, for a verdict: printable ASCII from a fixed set, spaces kept, bounded."""
+    text = str(exc)[:limit]
+    return "".join(c if c.isascii() and (c.isalnum() or c in " ._/@+=:,;~()'#%-") else "?" for c in text)
+
+
+def _size(n: int) -> str:
+    return f"{n // (1024 * 1024)} MB" if n >= 1024 * 1024 else f"{n} bytes"
+
+
+def read_archive(data: bytes, filename: str, strip_first: bool, report: ArchiveReport | None = None) -> dict[str, bytes]:
+    """{member path: first MAX_SCAN_FILE bytes} for the regular files of a .tgz/.tar.gz/.zip/.whl.
+
+    A large archive is read within the bounds ArchiveReport describes, never refused for its size: what was left out is
+    counted in `report`. (Until 2026-12-12 an archive declaring more than MAX_DECLARED_TOTAL in all, or one member over
+    MAX_MEMBER_SIZE, was refused whole: Anthropic's claude-code extension, whose .vsix bundles its native binary, came
+    back not_run four times for that.)"""
+    report = report if report is not None else ArchiveReport()
     out: dict[str, bytes] = {}
+    scanned = 0
     lowered = filename.lower()
-    if lowered.endswith((".zip", ".whl")):
+    if lowered.endswith((".zip", ".whl", ".vsix")):
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
-            declared = 0
             for i, info in enumerate(zf.infolist()):
-                if i >= MAX_MEMBERS or info.is_dir():
+                if info.is_dir():
                     continue
-                declared += info.file_size
-                if info.file_size > MAX_MEMBER_SIZE or declared > MAX_DECLARED_TOTAL:
-                    raise StaticError("archive too large to inspect")
+                if i >= MAX_MEMBERS or scanned >= MAX_SCAN_TOTAL:
+                    report.unread += 1
+                    report.stopped = report.stopped or ("the archive has more than "
+                                                        f"{MAX_MEMBERS} members" if i >= MAX_MEMBERS else
+                                                        f"{_size(MAX_SCAN_TOTAL)} had been read")
+                    continue
+                report.members += 1
+                report.largest = max(report.largest, info.file_size)
                 path = _member_path(info.filename, strip_first)
-                if path is not None:
-                    with zf.open(info) as fh:
-                        out[path] = fh.read(MAX_SCAN_FILE)
+                if path is None:
+                    continue
+                with zf.open(info) as fh:
+                    head = fh.read(MAX_SCAN_FILE)
+                out[path] = head
+                scanned += len(head)
+                report.read += 1
+                if info.file_size > MAX_SCAN_FILE:
+                    report.partial += 1
         return out
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
         declared = 0
         for i, member in enumerate(tar):
             if i >= MAX_MEMBERS:
+                report.stopped = f"the archive has more than {MAX_MEMBERS} members"
                 break
             declared += member.size
-            if member.size > MAX_MEMBER_SIZE or declared > MAX_DECLARED_TOTAL:
-                raise StaticError("archive too large to inspect")
+            if declared > MAX_DECLARED_TOTAL or scanned >= MAX_SCAN_TOTAL:
+                # what follows would mean decompressing past the bound: the remaining members are not counted either
+                report.stopped = (f"reaching them would mean decompressing more than {_size(MAX_DECLARED_TOTAL)} of the "
+                                  "archive") if declared > MAX_DECLARED_TOTAL else f"{_size(MAX_SCAN_TOTAL)} had been read"
+                report.unread += 1 if member.isfile() else 0
+                break
             if not member.isfile():
                 continue
+            report.members += 1
+            report.largest = max(report.largest, member.size)
             path = _member_path(member.name, strip_first)
             fh = tar.extractfile(member)
             if path is not None and fh is not None:
-                out[path] = fh.read(MAX_SCAN_FILE)
+                head = fh.read(MAX_SCAN_FILE)
+                out[path] = head
+                scanned += len(head)
+                report.read += 1
+                if member.size > MAX_SCAN_FILE:
+                    report.partial += 1
     return out
 
 
@@ -368,12 +439,16 @@ class StaticResult:
     # is exactly what was read and hashed) and what the checks learned about its layout
     payload: bytes | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    # why there is no payload, in words a verdict can carry: the artifact could not be fetched, was larger than the worker
+    # fetches, or was fetched but is not a readable archive (different causes, which a not_run reason must not merge)
+    unavailable: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {"ecosystem": self.ecosystem, "name": self.name, "version": self.version, "previous": self.previous,
                 "found": self.found, "missing_release": self.missing_release, "previous_found": self.previous_found,
                 "artifacts": self.artifacts, "findings": self.findings, "notes": self.notes,
-                "mismatch": self.mismatch, "other_files": self.other_files, "extra": self.extra}
+                "mismatch": self.mismatch, "other_files": self.other_files, "extra": self.extra,
+                "unavailable": self.unavailable}
 
 
 def _filename(url: str) -> str:
@@ -480,11 +555,15 @@ def _npm_files(source, meta: dict | None, result: StaticResult, subject: bool,
         if ok is False:
             result.mismatch = f"{esc(art['filename'])}: the tarball does not match the registry's integrity value"
         result.mismatch = result.mismatch or _job_digest_mismatch(job_artifacts, art)
+    report = ArchiveReport()
     try:
-        return read_archive(data, _filename(url) or "package.tgz", strip_first=True)
+        files = read_archive(data, _filename(url) or "package.tgz", strip_first=True, report=report)
     except (StaticError, tarfile.TarError, zipfile.BadZipFile, OSError, EOFError) as exc:
         result.notes.append(f"the tarball of {label} could not be read ({esc(exc)})")
         return None
+    if report.note(f"the tarball of {label}"):
+        result.notes.append(report.note(f"the tarball of {label}"))
+    return files
 
 
 def _manifest(files: dict[str, bytes] | None) -> dict | None:
@@ -688,11 +767,14 @@ def _pypi_files(source, release: dict, result: StaticResult, subject: bool,
             if want and want != digest:
                 result.mismatch = f"{esc(filename)}: the file does not match the registry's sha256"
             result.mismatch = result.mismatch or _job_digest_mismatch(job_artifacts, art)
+        report = ArchiveReport()
         try:
-            members = read_archive(data, filename, strip_first=not filename.endswith(".whl"))
+            members = read_archive(data, filename, strip_first=not filename.endswith(".whl"), report=report)
         except (StaticError, tarfile.TarError, zipfile.BadZipFile, OSError, EOFError) as exc:
             result.notes.append(f"{esc(filename)} of {label} could not be read ({esc(exc)})")
             continue
+        if report.note(f"{esc(filename)} of {label}"):
+            result.notes.append(report.note(f"{esc(filename)} of {label}"))
         for path, content in members.items():
             merged.setdefault(path, content)
     return merged, chosen

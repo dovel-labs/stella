@@ -202,6 +202,62 @@ def test_vsix_members_are_read_in_memory_only(tmp_path):
     assert not any(tmp_path.iterdir())
 
 
+def _large_vsix() -> bytes:
+    """A .vsix like Anthropic's claude-code linux-x64 build: a manifest, some JavaScript and one bundled native binary
+    over the 256 MB a member could declare before 2026-12-12 (zeros, so it compresses to a few hundred KB). Generated
+    here, never committed."""
+    raw = io.BytesIO()
+    with zipfile.ZipFile(raw, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        zf.writestr("extension/package.json", json.dumps({"name": "claude-code", "main": "./extension.js"}))
+        zf.writestr("extension/extension.js", "exports.activate = () => {};\n")
+        with zf.open("extension/resources/native-binary/claude", "w", force_zip64=True) as fh:
+            fh.write(b"\x7fELF" + b"\0" * 60)
+            chunk = b"\0" * (8 << 20)
+            for _ in range(36):  # 288 MB
+                fh.write(chunk)
+    return raw.getvalue()
+
+
+def test_a_large_vsix_is_inspected_in_bounds_and_still_runs():
+    # 2026-12-12, production: anthropic.claude-code 2.1.341 (Open VSX and the Marketplace) came back not_run four times,
+    # "not detonated: the artifact could not be fetched or read"; the static notes said "the .vsix could not be read
+    # (archive too large to inspect)". The file had been fetched and its hash matched: only the reader refused it.
+    data = _large_vsix()
+    entry, url = _mk_version("2.1.341", data, platform="linux-x64")
+    result = es.check("vscode", "anthropic.claude-code", "2.1.341", None, Marketplace([entry], {url: data}))
+    assert result.payload == data and result.found and result.unavailable is None and not result.mismatch
+    assert result.extra["main"] == "extension.js"
+    # the bundled binary was read in its first bytes (still recognized as native) and the verdict says what was not read
+    assert any("scanned in their first 1 MB only" in n and "the largest is 288 MB" in n for n in result.notes)
+
+
+def test_a_vsix_bomb_stops_at_the_scan_budget(monkeypatch):
+    monkeypatch.setattr(package_static, "MAX_SCAN_TOTAL", 3000)
+    monkeypatch.setattr(package_static, "MAX_SCAN_FILE", 1000)
+    data = vsix({f"f{i}.js": "x" * 5000 for i in range(10)})
+    report = package_static.ArchiveReport()
+    files = es.vsix_files(data, report)
+    # [Content_Types].xml and the manifest come first in the zip, then three of the ten scripts fill the budget
+    assert len(files) == 3 and report.read == 5 and report.unread == 7
+    assert "the files after the first 5 were not read, because 3000 bytes had been read" in report.note("the .vsix")
+
+
+def test_not_run_names_the_cause_fetch_size_or_read():
+    big_url = "https://pub.gallerycdn.vsassets.io/x"
+
+    class TooBig(Marketplace):
+        def bytes(self, url, limit=package_static.MAX_ARTIFACT):
+            raise StaticError("larger than the inspection limit")
+
+    entry, url = _mk_version("1.0.0", b"PK")
+    fetched_garbage = es.check("vscode", "pub.ext", "1.0.0", None, Marketplace([entry], {url: b"not a zip"}))
+    assert fetched_garbage.unavailable.startswith("the .vsix was fetched but could not be read as an archive")
+    unreachable = es.check("vscode", "pub.ext", "1.0.0", None, Marketplace([entry], {}))
+    assert unreachable.unavailable == "the .vsix could not be fetched (HTTP 404)"
+    too_big = es.check("vscode", "pub.ext", "1.0.0", None, TooBig([entry], {big_url: b""}))
+    assert too_big.unavailable == "the .vsix is larger than the 200 MB the worker fetches"
+
+
 # -- the unpacking and the activation, run for real on a benign extension written here ----------
 
 
@@ -426,3 +482,13 @@ def test_the_es_wrapper_exports_every_api_name():
     block = js.split("const ALL_NAMES = (", 1)[1].split(").split(' ')", 1)[0]
     names = "".join(part.split("'")[1] for part in block.split("+")).split(" ")
     assert len(names) > 190 and all(f"{n} = q('{n}')" in mjs for n in names)
+
+
+def test_a_vsix_that_cannot_be_read_says_so_in_the_not_run_reason(tmp_path, key):
+    entry, url = _mk_version("1.0.0", b"x")
+    result = det.detonate("vscode", "pub.ext", "1.0.0", key, tmp_path / "out", static_source=Marketplace([entry], {url: b"x"}),
+                          sandbox_factory=lambda *a, **k: pytest.fail("nothing runs"), kind="ide_extension")
+    reason = result.document["reasons"][0]
+    assert result.document["verdict"] == "not_run" and reason["rule"] == "not_run"
+    assert reason["detail"].startswith("not detonated: the .vsix was fetched but could not be read as an archive")
+    _check_signed(result, key)

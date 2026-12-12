@@ -452,6 +452,8 @@ def _fetch(src, url: str, result: StaticResult, subject: bool) -> bytes | None:
             result.missing_release = str(exc) == "HTTP 404"
         label = "this commit" if subject else "the previous commit"
         result.notes.append(f"the archive of {label} could not be fetched ({esc(exc)})")
+        if subject:
+            result.unavailable = f"the archive of the commit could not be fetched ({ps.words(exc)})"
         return None
 
 
@@ -531,12 +533,14 @@ def check(name: str, version: str, previous: str | None, src=None,
     except (StaticError, tarfile.TarError, OSError, EOFError) as exc:
         result.found = False
         result.notes.append(f"the archive could not be read ({esc(exc)})")
+        result.unavailable = f"the archive was fetched but could not be read ({ps.words(exc)})"
         return result
     files = _under(tree, path)
     if not files:
         result.found = False
         result.missing_release = True
         result.notes.append(f"the commit has no files under {esc(path)}")
+        result.unavailable = f"the commit has no files under {esc(path)}"
         return result
     result.payload = data
     left_out = verification.missing + verification.submodules

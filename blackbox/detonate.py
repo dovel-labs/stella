@@ -914,6 +914,8 @@ import json, os, sys, zipfile
 src, dst, ext_id, version = sys.argv[1:5]
 os.makedirs(dst, exist_ok=False)
 count = 0
+written = 0
+LIMIT = 4 << 30  # what one .vsix may unpack to: a decompression bomb stops here, and the install fails
 with zipfile.ZipFile(src) as zf:
     for info in zf.infolist():
         if info.is_dir() or not info.filename.startswith("extension/"):
@@ -928,6 +930,9 @@ with zipfile.ZipFile(src) as zf:
                 chunk = fh.read(1 << 20)
                 if not chunk:
                     break
+                written += len(chunk)
+                if written > LIMIT:
+                    sys.exit("the .vsix unpacks to more than 4 GB; stopped")
                 out.write(chunk)
         if (info.external_attr >> 16) & 0o111:
             os.chmod(target, 0o755)
@@ -1560,7 +1565,8 @@ def detonate(
     elif static.missing_release:
         incomplete = f"not detonated: there is no release {esc(name)}@{esc(version)}"
     elif kind in ("ide_extension", "agent_skill") and static.payload is None:
-        incomplete = "not detonated: the artifact could not be fetched or read (see the static notes)"
+        incomplete = "not detonated: " + (static.unavailable or "the artifact could not be fetched or read (see the "
+                                                                   "static notes)")
     else:
         prepare_home(home, ecosystem, plants, kind)
         plan, mounts = _kind_setup(kind, ecosystem, name, version, static, run_dir, plants)
