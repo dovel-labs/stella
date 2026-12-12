@@ -1423,6 +1423,9 @@ class DetonationResult:
     document: dict[str, Any]
     signature: dict[str, Any]
     outcome: dict[str, Any]
+    # detonate(defer_shadow=True): the shadow comparison still to run, after the verdict is posted (it never raises);
+    # None when there is none or it has run
+    finish_shadow: Callable[[], None] | None = None
 
 
 def _redact(obj: Any, tokens: dict[str, str]) -> Any:
@@ -1511,6 +1514,52 @@ def decide(harm: list[dict], suspicious: list[dict], static_findings: list[dict]
 BASELINE_MIN_SECONDS = 60
 RETRY_MAY_HELP = "may_help"
 RETRY_NOT_UNTIL = "not_until_worker_changes"
+
+# Where the release-diff work can fail (detonate's compare()), in the words a verdict's releaseDiff statement uses.
+_STEP_WORDS = {
+    "signals": "reading this run's signals",
+    "base_choice": "choosing the comparison base",
+    "base_run": "running the comparison base",
+    "base_prune": "removing the comparison base's run files",
+    "first_seen": "reading the first-seen record",
+    "release_diff_static": "comparing the static checks with the base",
+    "release_diff_decision": "deciding under the release-diff rules",
+}
+# How strict a verdict is: a release-diff verdict reached after a failure is never less strict than the classic one.
+_VERDICT_RANK = {"no_harm_observed": 0, "not_run": 1, "suspicious": 2, "malicious": 3}
+
+
+def _failure(errors: list[dict[str, str]], step: str, exc: BaseException) -> None:
+    """A failure in the release-diff work, as recorded: the step and the exception's class, never its message (which can
+    carry a package's text) or a traceback."""
+    errors.append({"step": step, "error": clean_detail(type(exc).__name__, 80)})
+
+
+# What a comparison base's run keeps once its observations are in the cache and the comparison is made.
+BASE_RUN_KEEP = ("outcome.json", "verdict.json", "verdict.sig.json")
+
+
+def prune_base_runs(root: Path) -> None:
+    """Cut each comparison base's run folder under `root` (a release's `<run>/baseline/`) down to BASE_RUN_KEEP: its
+    outcome.json (its signals, verdict and ledger head), its verdict and signature. Its ledger, phase output, gateway and
+    sink logs, traces, static.json and verifier copy are removed. Nothing outside `root` is touched, and links are
+    removed, never followed."""
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        return
+    for run in root.iterdir():
+        if run.is_symlink() or not run.is_dir():
+            continue
+        for item in run.iterdir():
+            if item.name in BASE_RUN_KEEP and item.is_file() and not item.is_symlink():
+                continue
+            if item.is_dir() and not item.is_symlink():
+                shutil.rmtree(item, ignore_errors=True)
+            else:
+                try:
+                    item.unlink()
+                except OSError:
+                    pass
 
 
 def _previous_observations(ecosystem: str, name: str, previous: str, kind: str, image_ref: str,
@@ -1643,10 +1692,18 @@ def detonate(
     retry_hints: bool = False,
     baseline_age_days: int = release_diff.DEFAULT_AGE_DAYS,
     first_seen_policy: str = release_diff.DEFAULT_POLICY,
+    defer_shadow: bool = False,
     _baseline_of: str | None = None,
 ) -> DetonationResult:
     """Detonate one release and write its signed verdict. See the module docstring. `rules`: the rule set that decides
-    (blackbox/release_diff.py); `shadow_rules`: also decide under the other one and record it in outcome.json only."""
+    (blackbox/release_diff.py); `shadow_rules`: also decide under the other one and record it in outcome.json only.
+
+    With the classic rules deciding and the release-diff rules in the shadow, the verdict, its signature, the ledger and
+    a first outcome.json (`shadow`: pending) are written before any of the release-diff work runs, and that work cannot
+    change the first three: every step is guarded, a failure is recorded under outcome.json's `shadow`, and outcome.json
+    is then rewritten whole (atomically, so a failed rewrite leaves the first one). With
+    `defer_shadow` that work is not run here but returned as `result.finish_shadow`, for the worker to call once the
+    verdict is posted."""
     validate(ecosystem, name, version, previous, kind)
     release_diff.check_rules(rules)
     if first_seen_policy not in release_diff.POLICIES:
@@ -1908,79 +1965,205 @@ def detonate(
     suspicious = _results(scenario.suspicious, ctx, tokens)
     completed = installed and incomplete is None
     diffing = rules == "release-diff" or shadow_rules
-    signals = baseline_mod.current_signals(ctx, tokens) if (diffing or _baseline_of) else []
     harm_fired = [r["predicate"] for r in harm if r["true"]]
     cache = (baseline_mod.Cache(baseline_cache) if baseline_cache is not None and sandbox is not None
              and image_ref != QUARANTINE_IMAGE else None)
-    mcp_digest = None
-    if kind == "mcp_server" and (mcp.get("current") or {}).get("answered"):
-        from blackbox import mcp_static
 
-        mcp_digest = mcp_static.digest(mcp["current"])
-    # The comparison base (section 4a of docs/QUARANTINE.md): the job's approved version, else the newest final release
-    # still listed that was published at least `baseline_age_days` before this one, read from the registry's metadata.
-    prev_state: dict[str, Any] = {"entry": None, "why": None, "meta": None}
-    base_version: str | None = None
-    published_own: str | None = None
-    if diffing and _baseline_of is None:
-        history = (package_static.release_history(static_source or package_static.HttpSource(), ecosystem, name)
-                   if ecosystem in ("npm", "pypi") else None)
-        candidates, why_none, published_own = baseline_mod.aged_candidates(history, version, baseline_age_days)
-        if job_base is not None:
-            known = next((h for h in history or [] if h["version"] == job_base), None)
-            age = (baseline_mod.aged_candidates([*(history or [])], version, 0)[0] if known else [])
-            age_of = next((c["ageDays"] for c in age if c["version"] == job_base), None)
-            chosen = [{"version": job_base, "published": known.get("published") if known else None, "ageDays": age_of,
-                       "chosenBy": "approved"}]
-        else:
-            chosen = [{**c, "chosenBy": "aged"} for c in candidates[:2]]  # a base whose own run showed harm: the next
-        prev_state["why"] = why_none if job_base is None else None
+    # 4. The classic decision, from this release's own run alone. It is made first and nothing after it changes it: the
+    # release-diff work below (the comparison base, a second sandbox, the cache) runs only once the release's own phases
+    # are done, and in the shadow only once the classic verdict is signed and written.
+    classic = _decide_under("classic", harm, suspicious, static, None, completed, incomplete, previous, [], {}, tokens)
+
+    def own_observations() -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """This run's signals and MCP text digests, for the cache and the comparison (read from the workspace, so
+        before it is removed)."""
+        found = baseline_mod.current_signals(ctx, tokens)
+        digest = None
+        if kind == "mcp_server" and (mcp.get("current") or {}).get("answered"):
+            from blackbox import mcp_static
+
+            digest = mcp_static.digest(mcp["current"])
+        return found, digest
+
+    signals: list[dict[str, Any]] | None = None
+    mcp_digest: dict[str, Any] | None = None
+    signal_error: Exception | None = None
+    if _baseline_of is not None:
+        # a run of a comparison base: without its signals it is no base, so a failure here fails this run and the
+        # comparison that asked for it is not possible (_previous_observations)
+        signals, mcp_digest = own_observations()
+    elif diffing:
+        try:
+            signals, mcp_digest = own_observations()
+        except Exception as exc:  # recorded by compare(); never fails the release's own verdict
+            signal_error = exc
+    budget_end = started + seconds  # the same budget as the release's own run; a base run gets what is left of it
+
+    def compare() -> dict[str, Any]:
+        """The release-diff work (section 4a of docs/QUARANTINE.md), every step guarded: a failure is recorded in
+        `errors` (the step and the exception's class, no message) and never raised. Choosing or running the base
+        failing leaves no base, so nothing is subtracted; a later step failing leaves no release-diff decision."""
+        errors: list[dict[str, str]] = []
+        work: dict[str, Any] = {"errors": errors, "prev_state": {"entry": None, "why": None, "meta": None},
+                                "base_version": None, "published_own": None, "policies": {}, "decided": None}
+        if signals is None:
+            _failure(errors, "signals", signal_error or RuntimeError())
+            return work
+        prev_state: dict[str, Any] = work["prev_state"]
+        chosen: list[dict[str, Any]] = []
+        try:
+            # the comparison base: the job's approved version, else the newest final release still listed that was
+            # published at least `baseline_age_days` before this one, read from the registry's metadata
+            history = (package_static.release_history(static_source or package_static.HttpSource(), ecosystem, name)
+                       if ecosystem in ("npm", "pypi") else None)
+            candidates, why_none, work["published_own"] = baseline_mod.aged_candidates(history, version,
+                                                                                       baseline_age_days)
+            if job_base is not None:
+                known = next((h for h in history or [] if h["version"] == job_base), None)
+                age = (baseline_mod.aged_candidates([*(history or [])], version, 0)[0] if known else [])
+                age_of = next((c["ageDays"] for c in age if c["version"] == job_base), None)
+                chosen = [{"version": job_base, "published": known.get("published") if known else None,
+                           "ageDays": age_of, "chosenBy": "approved"}]
+            else:
+                chosen = [{**c, "chosenBy": "aged"} for c in candidates[:2]]  # a base whose own run showed harm: the next
+            prev_state["why"] = why_none if job_base is None else None
+        except Exception as exc:
+            _failure(errors, "base_choice", exc)
+            chosen, prev_state["why"] = [], f"choosing the comparison base failed with {errors[-1]['error']}"
         if sandbox is None:
             chosen, prev_state["why"] = [], "this release was not run"
         for cand in chosen:
-            state = _previous_observations(
-                ecosystem, name, cand["version"], kind, image_ref, baseline_cache, run_dir, key_path,
-                int(started + seconds - time.time()), test_packages, given_static_source, sandbox_factory, rng,
-                mcp_command, mcp_args, launch)
-            prev_state = state
+            failed = False
+            try:
+                # what is left of the budget, never more: the release's own phases are already done
+                state = _previous_observations(
+                    ecosystem, name, cand["version"], kind, image_ref, baseline_cache, run_dir, key_path,
+                    max(0, int(budget_end - time.time())), test_packages, given_static_source, sandbox_factory, rng,
+                    mcp_command, mcp_args, launch)
+                if state["entry"] is not None:
+                    meta = {**state["meta"], "version": cand["version"], "chosenBy": cand["chosenBy"]}
+                    if cand.get("published"):
+                        meta["publishedAt"] = cand["published"]
+                    if isinstance(cand.get("ageDays"), int):
+                        meta["ageDays"] = cand["ageDays"]
+                    state = {**state, "meta": meta}
+            except Exception as exc:
+                _failure(errors, "base_run", exc)
+                failed = True
+                state = {"entry": None, "meta": None,
+                         "why": f"running the comparison base failed with {errors[-1]['error']}"}
+            finally:
+                try:
+                    prune_base_runs(run_dir / "baseline")
+                except Exception as exc:
+                    _failure(errors, "base_prune", exc)
+            prev_state = work["prev_state"] = state
             if state["entry"] is not None:
-                base_version = cand["version"]
-                meta = {**state["meta"], "version": cand["version"], "chosenBy": cand["chosenBy"]}
-                if cand.get("published"):
-                    meta["publishedAt"] = cand["published"]
-                if isinstance(cand.get("ageDays"), int):
-                    meta["ageDays"] = cand["ageDays"]
-                prev_state["meta"] = meta
+                work["base_version"] = cand["version"]
                 break
-    first_seen = cache.first_seen(ecosystem, name, kind, image_ref) if cache is not None and diffing else {}
-    rd_static = (_release_diff_static(kind, ecosystem, name, version, previous, base_version, static, pkg_static, mcp,
-                                      prev_state.get("entry"), static_source, job_artifacts)
-                 if diffing else None)
-    decided = {}
-    policies = {}
-    for r in release_diff.RULES:
-        if r != rules and not shadow_rules:
-            continue
-        if r == "classic":
-            decided[r] = _decide_under(r, harm, suspicious, static, rd_static, completed, incomplete, previous, signals,
-                                       prev_state, tokens, base_version)
-            continue
-        for policy in release_diff.POLICIES:
-            policies[policy] = _decide_under(r, harm, suspicious, static, rd_static, completed, incomplete, previous,
-                                             signals, prev_state, tokens, base_version, first_seen, policy,
-                                             job_base is not None and base_version == job_base, baseline_age_days)
-        decided[r] = policies[first_seen_policy]
-    verdict, reasons, authority, static_out, diff_block = decided[rules][:5]
-    if cache is not None and (diffing or _baseline_of):
-        # this run's own record for later releases: its signatures, which of them raised review in its own verdict under
-        # the release-diff rules (or, for a run of a base version, the classic rules: every one), and that verdict
-        own = decided["release-diff"] if diffing else decided["classic"]
-        own_keys = own[5] if diffing else [baseline_mod.sig_key(s) for s in signals]
-        cache.put(baseline_mod.Cache.key(ecosystem, name, version, kind, image_ref), run_dir.name, installed, harm_fired,
-                  signals, verdict=own[0], reasons=own_keys, decided_by="release-diff" if diffing else "classic",
-                  published=published_own, mcp=mcp_digest)
-        if diffing and own[0] != "no_harm_observed":
-            cache.record_first_seen(ecosystem, name, kind, image_ref, own_keys, version, published_own, own[0])
+            if failed:
+                break
+        try:
+            first_seen = cache.first_seen(ecosystem, name, kind, image_ref) if cache is not None else {}
+        except Exception as exc:
+            _failure(errors, "first_seen", exc)
+            return work
+        try:
+            rd_static = _release_diff_static(kind, ecosystem, name, version, previous, work["base_version"], static,
+                                             pkg_static, mcp, prev_state.get("entry"), static_source, job_artifacts)
+        except Exception as exc:
+            _failure(errors, "release_diff_static", exc)
+            return work
+        try:
+            policies = {}
+            for policy in release_diff.POLICIES:
+                policies[policy] = _decide_under("release-diff", harm, suspicious, static, rd_static, completed,
+                                                 incomplete, previous, signals, prev_state, tokens,
+                                                 work["base_version"], first_seen, policy,
+                                                 job_base is not None and work["base_version"] == job_base,
+                                                 baseline_age_days)
+            work["policies"], work["decided"] = policies, policies[first_seen_policy]
+        except Exception as exc:
+            _failure(errors, "release_diff_decision", exc)
+        return work
+
+    def store(work: dict[str, Any], own: tuple, by_release_diff: bool) -> None:
+        """This run's record for later releases: its signatures, which of them were reasons in its own verdict, and that
+        verdict. Never raises (a full disk, an unwritable cache): the failure is recorded."""
+        if cache is None or signals is None:
+            return
+        try:
+            own_keys = own[5] if by_release_diff else [baseline_mod.sig_key(s) for s in signals]
+            cache.put(baseline_mod.Cache.key(ecosystem, name, version, kind, image_ref), run_dir.name, installed,
+                      harm_fired, signals, verdict=own[0], reasons=own_keys,
+                      decided_by="release-diff" if by_release_diff else "classic", published=work["published_own"],
+                      mcp=mcp_digest)
+            if by_release_diff and own[0] != "no_harm_observed":
+                cache.record_first_seen(ecosystem, name, kind, image_ref, own_keys, version, work["published_own"],
+                                        own[0])
+        except Exception as exc:
+            _failure(work["errors"], "cache_write", exc)
+
+    def record(work: dict[str, Any]) -> None:
+        """What the release-diff work found, into outcome.json (local only, never signed or posted)."""
+        prev_state = work["prev_state"]
+        if signals is not None:
+            outcome["baseline_signals"] = baseline_mod.stored_signals(signals)
+            outcome["mcp_digest"] = mcp_digest
+        if work["policies"]:
+            # both first-seen policies, whichever decided (release_diff.POLICIES)
+            outcome["policies"] = _redact({p: {"verdict": d[0], "reasons": d[1]} for p, d in work["policies"].items()},
+                                          tokens)
+        if prev_state.get("why") or prev_state.get("meta"):
+            outcome["baseline"] = {"why": prev_state.get("why"), **(prev_state.get("meta") or {})}
+
+    def shadow_of(decision: tuple | None, rules_name: str, errors: list[dict[str, str]]) -> dict[str, Any]:
+        """What the other rule set would have decided: recorded for comparison, never signed or posted."""
+        if decision is None:
+            out: dict[str, Any] = {"rules": rules_name, "status": "failed"}
+        else:
+            o_verdict, o_reasons, _, o_static, o_block = decision[:5]
+            out = {"rules": rules_name, "status": "decided", "verdict": o_verdict,
+                   "authority": verdict_mod.VERDICT_AUTHORITY[o_verdict], "reasons": o_reasons, "static": o_static,
+                   **({"releaseDiff": o_block} if o_block else {})}
+        if errors:
+            out["errors"] = list(errors)
+        return _redact(out, tokens)
+
+    work: dict[str, Any] | None = None
+    fallback = False
+    if rules == "release-diff":
+        # Release-diff decides. A failure choosing or running the base: no comparison, nothing subtracted (compare).
+        # A failure in the release-diff decision itself, or a verdict weaker than the classic one after any failure:
+        # the classic decision stands, and the releaseDiff block says so.
+        work = compare()
+        decided = work["decided"]
+        fallback = decided is None or bool(work["errors"]) and _VERDICT_RANK[decided[0]] < _VERDICT_RANK[classic[0]]
+        if not fallback:
+            verdict, reasons, authority, static_out, diff_block = decided[:5]
+        else:
+            verdict, reasons, authority, static_out = classic[:4]
+            first = work["errors"][0]
+            why = (f"the release-diff rules met an error while {_STEP_WORDS.get(first['step'], first['step'])} "
+                   f"({first['error']}), so the classic rules decided this verdict")
+            try:
+                diff_block = release_diff.block(previous, release_diff.NOT_POSSIBLE, clean_detail(why), [], [], None,
+                                                first_seen_policy, baseline_age_days)
+            except Exception:
+                diff_block = None
+        store(work, classic if fallback else decided, not fallback)
+    else:
+        verdict, reasons, authority, static_out = classic[:4]
+        diff_block = None
+    base_errors: list[dict[str, str]] = []
+    if _baseline_of is not None and cache is not None:
+        # a run of a comparison base, decided under the classic rules: every signal it showed raised review
+        try:
+            cache.put(baseline_mod.Cache.key(ecosystem, name, version, kind, image_ref), run_dir.name, installed,
+                      harm_fired, signals, verdict=verdict, reasons=[baseline_mod.sig_key(s) for s in signals],
+                      decided_by="classic", published=None, mcp=mcp_digest)
+        except Exception as exc:  # its observations are still in its outcome.json, which the comparison reads
+            _failure(base_errors, "cache_write", exc)
 
     elapsed = int(time.time() - started)
     artifacts = _artifacts(static, gateway, ecosystem, name, version, notes)
@@ -2101,24 +2284,27 @@ def detonate(
     (run_dir / "verify_verdict.py").write_bytes(Path(verdict_mod.__file__).read_bytes().replace(b"\r\n", b"\n"))
     outcome = {**outcome_body, "run_id": run_dir.name, "kind": kind, "phases": [p.__dict__ for p in phases_run],
                "ledger_head": final_record["hash"], "notes": _redact(static.notes + notes, tokens), "image": image_ref}
-    if _baseline_of is not None or diffing:
+    if _baseline_of is not None:
         outcome["baseline_signals"] = baseline_mod.stored_signals(signals)
         outcome["mcp_digest"] = mcp_digest
-    if policies:
-        # both first-seen policies, whichever decided (release_diff.POLICIES)
-        outcome["policies"] = _redact({p: {"verdict": d[0], "reasons": d[1]} for p, d in policies.items()}, tokens)
+        if base_errors:
+            outcome["release_diff_errors"] = base_errors
+    if work is not None:  # the release-diff rules decided
+        record(work)
+        if work["errors"]:
+            outcome["release_diff_errors"] = list(work["errors"])
+        if fallback:
+            outcome["classic_fallback"] = True
+        if shadow_rules:
+            outcome["shadow"] = shadow_of(classic, "classic", [])
     if spec is not None:
         outcome["launch"] = mcp_launch.conditions(spec, launch_attempts, launch_answered)
-    if prev_state.get("why") or prev_state.get("meta"):
-        outcome["baseline"] = {"why": prev_state.get("why"), **(prev_state.get("meta") or {})}
     if mcp.get("summary") is not None:
         outcome["mcp"] = _redact(mcp["summary"], tokens)
-    for other, (o_verdict, o_reasons, _, o_static, o_block, *_) in decided.items():
-        if other != rules:
-            # what the other rule set would have decided: recorded for comparison, never signed or posted
-            outcome["shadow"] = _redact({"rules": other, "verdict": o_verdict,
-                                         "authority": verdict_mod.VERDICT_AUTHORITY[o_verdict], "reasons": o_reasons,
-                                         "static": o_static, **({"releaseDiff": o_block} if o_block else {})}, tokens)
+    # the classic rules decided and the release-diff rules run in the shadow: after the verdict is signed and written
+    shadow_pending = rules == "classic" and shadow_rules
+    if shadow_pending:
+        outcome["shadow"] = {"rules": "release-diff", "status": "pending"}
     if tsa_url:
         from blackbox import rfc3161
 
@@ -2132,7 +2318,35 @@ def detonate(
                                                                               if (run_dir / "previous").exists() else ()))
     if not keep_home and home.exists():
         shutil.rmtree(home, ignore_errors=True)
-    return DetonationResult(run_dir, document, signature, outcome)
+    result = DetonationResult(run_dir, document, signature, outcome)
+    if shadow_pending:
+        ran: list[bool] = []
+
+        def finish_shadow() -> None:
+            """The shadow comparison. Never raises: whatever fails is recorded in outcome.json under `shadow`, and the
+            verdict, its signature and the release's own files are never touched."""
+            if ran:
+                return
+            ran.append(True)
+            result.finish_shadow = None
+            try:
+                shadow_work = compare()
+                store(shadow_work, shadow_work["decided"] or classic, shadow_work["decided"] is not None)
+                record(shadow_work)
+                outcome["shadow"] = shadow_of(shadow_work["decided"], "release-diff", shadow_work["errors"])
+            except Exception as exc:
+                outcome["shadow"] = {"rules": "release-diff", "status": "failed",
+                                     "errors": [{"step": "shadow", "error": clean_detail(type(exc).__name__, 80)}]}
+            try:
+                baseline_mod.write_atomic(run_dir / "outcome.json", canonical_json(outcome) + b"\n")
+            except Exception:
+                pass  # the outcome.json written before the shadow work stays as it was (the write is atomic)
+
+        if defer_shadow:
+            result.finish_shadow = finish_shadow  # the worker posts the verdict first, then calls this
+        else:
+            finish_shadow()
+    return result
 
 
 @dataclass
