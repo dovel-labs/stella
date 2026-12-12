@@ -70,6 +70,7 @@ RELEASE_DIFF_COMPARISONS = ("compared", "not_possible", "no_previous_version")
 BASELINE_SOURCES = ("sandbox_run", "cache")
 BASELINE_CHOICES = ("aged", "approved")
 FIRST_SEEN_POLICIES = ("age", "approval")
+RETRY_HINTS = ("may_help", "not_until_worker_changes")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HEX16 = re.compile(r"[0-9a-f]{16}")
 _HEX = re.compile(r"(?:[0-9a-f]{2})+")
@@ -235,7 +236,15 @@ def document_errors(doc: Any) -> list[str]:
         out.append("conditions: expected an object")
     else:
         _keys(conditions, ("phases", "seconds", "network", "honeytokens", "image", "stella"),
-              ("runtime", "addedDependencies", "launch", "jobBaseline"), "conditions", out)
+              ("runtime", "addedDependencies", "launch", "jobBaseline", "retry", "rulesId"), "conditions", out)
+        if "retry" in conditions:
+            if conditions["retry"] not in RETRY_HINTS:
+                out.append(f"conditions.retry: expected one of {list(RETRY_HINTS)}")
+            if doc.get("verdict") != "not_run":
+                out.append("conditions.retry: only a not_run verdict carries a retry hint")
+        if "rulesId" in conditions and (not isinstance(conditions["rulesId"], str)
+                                        or not re.fullmatch(r"[0-9a-f]{8,64}", conditions["rulesId"])):
+            out.append("conditions.rulesId: expected 8 to 64 lowercase hex characters")
         if "jobBaseline" in conditions:
             jb = conditions["jobBaseline"]
             if not isinstance(jb, dict):

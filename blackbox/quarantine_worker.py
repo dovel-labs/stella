@@ -128,11 +128,13 @@ class DarwinClient:
     # A Darwin that refused a stated budget once (an older one): claimed from without it after that.
     states_budget: bool = True
 
-    def claim(self, worker: str, budget_seconds: int | None = None) -> dict[str, Any] | None:
-        stated = budget_seconds is not None and self.states_budget
-        status, body = self._post("/v1/quarantine/worker/claim", {"worker": worker, **({"budgetSeconds": budget_seconds} if stated else {})})
+    def claim(self, worker: str, budget_seconds: int | None = None, rules_id: str | None = None) -> dict[str, Any] | None:
+        stated = (budget_seconds is not None or rules_id is not None) and self.states_budget
+        extras = {**({"budgetSeconds": budget_seconds} if budget_seconds is not None else {}),
+                  **({"rulesId": rules_id} if rules_id is not None else {})}
+        status, body = self._post("/v1/quarantine/worker/claim", {"worker": worker, **(extras if stated else {})})
         if status == 422 and stated:
-            self.states_budget = False
+            self.states_budget = False  # an older Darwin: claimed from without the budget and the rules identifier
             status, body = self._post("/v1/quarantine/worker/claim", {"worker": worker})
         if status == 204:
             return None
@@ -291,7 +293,7 @@ def run_worker(darwin_url: str, key_path: Path, out_dir: Path, once: bool, worke
                log: Callable[[str], None] | None = None, sleep: Callable[[float], None] = time.sleep,
                test_packages: Path | None = None, sweep: Callable[[], list[str]] | None = None,
                rules: str = "classic", shadow_rules: bool = False, baseline_cache: Path | None = None,
-               baseline_age_days: int = 14, first_seen_policy: str = "age") -> int:
+               baseline_age_days: int = 14, first_seen_policy: str = "age", retry_hints: bool = False) -> int:
     """Claim and detonate until there is nothing to do (`once`: at most one job) or forever (loop). `test_packages`:
     test mode (the module docstring). `sweep`: what removes the sandboxes killed processes left (default: the docker
     runtime's sweep_orphans when detonating for real), before every claim."""
@@ -350,6 +352,13 @@ def run_worker(darwin_url: str, key_path: Path, out_dir: Path, once: bool, worke
         rule_options["baseline_cache"] = Path(baseline_cache) if baseline_cache else Path(out_dir) / "baseline-cache"
         rule_options["baseline_age_days"] = baseline_age_days
         rule_options["first_seen_policy"] = first_seen_policy
+    # retry hints: each not_run says whether running it again can help, and every verdict and claim names the rules
+    rules_id = None
+    if retry_hints:
+        from blackbox import baseline as baseline_mod
+
+        rule_options["retry_hints"] = True
+        rules_id = baseline_mod.rules_digest()
     done = 0
     backoff = poll_seconds
     while True:
@@ -369,7 +378,7 @@ def run_worker(darwin_url: str, key_path: Path, out_dir: Path, once: bool, worke
             log(f"removed {len(removed)} sandbox resource(s) that killed detonations left: {', '.join(removed[:6])}"
                 + (" ..." if len(removed) > 6 else ""))
         try:
-            job = client.claim(worker, seconds + det.DEADLINE_GRACE_SECONDS)
+            job = client.claim(worker, seconds + det.DEADLINE_GRACE_SECONDS, rules_id)
         except (WorkerError, OSError) as exc:
             if once:
                 raise WorkerError(str(exc)) from exc

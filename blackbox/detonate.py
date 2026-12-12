@@ -1509,6 +1509,8 @@ def decide(harm: list[dict], suspicious: list[dict], static_findings: list[dict]
 
 
 BASELINE_MIN_SECONDS = 60
+RETRY_MAY_HELP = "may_help"
+RETRY_NOT_UNTIL = "not_until_worker_changes"
 
 
 def _previous_observations(ecosystem: str, name: str, previous: str, kind: str, image_ref: str,
@@ -1638,6 +1640,7 @@ def detonate(
     baseline_cache: Path | None = None,
     launch: Any = None,
     job_baseline: Any = None,
+    retry_hints: bool = False,
     baseline_age_days: int = release_diff.DEFAULT_AGE_DAYS,
     first_seen_policy: str = release_diff.DEFAULT_POLICY,
     _baseline_of: str | None = None,
@@ -1710,13 +1713,20 @@ def detonate(
     runtime: dict[str, str] = {}
     tree_subject = _tree_subject(kind, ecosystem, name, static)
 
+    # Whether running the job again could give another answer (conditions.retry): set with the first cause of an
+    # incomplete run, from what the worker itself determined, never from the package's output.
+    retry: str | None = None
     if static.mismatch:
         incomplete = f"not detonated: {static.mismatch}"
+        retry = RETRY_MAY_HELP if "could not be checked" in static.mismatch else RETRY_NOT_UNTIL
     elif static.missing_release:
         incomplete = f"not detonated: there is no release {esc(name)}@{esc(version)}"
+        retry = RETRY_NOT_UNTIL
     elif kind in ("ide_extension", "agent_skill") and static.payload is None:
         incomplete = "not detonated: " + (static.unavailable or "the artifact could not be fetched or read (see the "
                                                                    "static notes)")
+        # a fetch that failed may succeed later; a file too large, unreadable or without the subject will not
+        retry = RETRY_MAY_HELP if "could not be fetched" in (static.unavailable or "could not be fetched") else RETRY_NOT_UNTIL
     else:
         prepare_home(home, ecosystem, plants, kind)
         plan, mounts = _kind_setup(kind, ecosystem, name, version, static, run_dir, plants, not_stdio is not None)
@@ -1776,6 +1786,7 @@ def detonate(
                 remaining = int(started + seconds - time.time())
                 if remaining < 15:
                     phases_run.append(PhaseResult(phase.name, None, 0, skipped="the run's time budget was spent"))
+                    retry = retry or RETRY_MAY_HELP
                     incomplete = incomplete or f"the time budget ({seconds} s) ran out before the release could be run {phase_words(phase.name)}"
                     continue
                 if not _fill_phase(phase, ecosystem, home, name, version, kind, mcp_command, mcp_effective, site):
@@ -1814,6 +1825,7 @@ def detonate(
                         own_scripts = npm_scripted_packages(home, snap)
                         own_builds = npm_own_platform_builds(home, tree_subject)
                     if not installed:
+                        retry = retry or RETRY_MAY_HELP  # a registry or gateway failure as often as the release
                         incomplete = (f"the release could not be installed (install exited {result.exit_code}"
                                       + (", timed out" if result.timed_out else "") + ")")
                 if ecosystem in ("pypi", "git") and installed:
@@ -1835,6 +1847,7 @@ def detonate(
                 unavailable = exc
             else:
                 incomplete = f"the sandbox failed: {type(exc).__name__}: {str(exc)[:300]}"
+                retry = RETRY_MAY_HELP
                 notes.append(incomplete)
         finally:
             sandbox.stop()
@@ -1864,6 +1877,7 @@ def detonate(
             mcp["previous_record"] = prev_record
         _mcp_findings(mcp, static, notes, previous)
         if installed and not mcp.get("answered_any") and not_stdio is None:
+            retry = retry or RETRY_NOT_UNTIL  # every attempt ended the same way under these rules
             incomplete = incomplete or _no_answer_reason(launch_attempts)
     reports = _activation_reports(run_dir, phases_run) if kind == "ide_extension" else []
     script_exits = _script_exits(run_dir) if kind == "agent_skill" else []
@@ -2068,6 +2082,9 @@ def detonate(
             # accepts the field) or under the release-diff rules; always in outcome.json
             **({"launch": mcp_launch.conditions(spec, launch_attempts, launch_answered)}
                if spec is not None and (spec.job != "absent" or rules == "release-diff") else {}),
+            # with retry hints: whether running a not_run job again can help, and the rules identifier to compare
+            **({"retry": retry or RETRY_MAY_HELP} if retry_hints and verdict == "not_run" else {}),
+            **({"rulesId": baseline_mod.rules_digest()} if retry_hints else {}),
             # the job's optional approved baseline, when it sent one: used, or ignored and why
             **({"jobBaseline": ({"status": "used", "version": job_base} if job_base is not None
                                 else {"status": "ignored", "problem": job_base_problem})}

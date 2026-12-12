@@ -148,6 +148,15 @@
             "answered": { "type": "string", "minLength": 1 }
           }
         },
+        "retry": {
+          "enum": ["may_help", "not_until_worker_changes"],
+          "description": "Optional (added compatibly to v1), only on a not_run verdict from a worker run with retry hints: may_help (a fetch or gateway failure, a failed install, a sandbox failure, the time budget spent) or not_until_worker_changes (a deterministic cause: no MCP initialize answer in any attempt, a release that does not exist, an artifact too large or unreadable, a digest mismatch). Classified from the cause the worker determined, never from the package's output."
+        },
+        "rulesId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8,64}$",
+          "description": "Optional (added compatibly to v1), from a worker run with retry hints: an opaque identifier of the worker's rules (a digest of the code that decides observations, findings and not_run causes). The worker sends the same value as rulesId when it claims jobs."
+        },
         "jobBaseline": {
           "type": "object",
           "additionalProperties": false,

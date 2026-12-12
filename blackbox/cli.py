@@ -866,7 +866,7 @@ def cmd_detonate(args) -> int:
         baseline_cache=Path(args.baseline_cache) if args.baseline_cache else None,
         launch=json.loads(args.launch) if args.launch else None,
         baseline_age_days=args.baseline_age_days, first_seen_policy=args.first_seen_policy,
-        job_baseline=json.loads(args.job_baseline) if args.job_baseline else None,
+        job_baseline=json.loads(args.job_baseline) if args.job_baseline else None, retry_hints=args.retry_hints,
     )
     doc = result.document
     kind = doc["subject"].get("kind", "package")
@@ -909,7 +909,7 @@ def cmd_quarantine_worker(args) -> int:
                    poll_seconds=args.poll_seconds, seconds=args.seconds,
                    test_packages=Path(args.test_packages) if args.test_packages else None,
                    rules=args.rules, shadow_rules=args.shadow_rules, baseline_age_days=args.baseline_age_days,
-                   first_seen_policy=args.first_seen_policy,
+                   first_seen_policy=args.first_seen_policy, retry_hints=args.retry_hints,
                    baseline_cache=Path(args.baseline_cache) if args.baseline_cache else None)
     except WorkerError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -1255,6 +1255,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mcp-command", help="MCP servers: the declared executable to start (default: the only one, the "
                                          "one named after the package, or one with mcp in its name)")
     p.add_argument("--mcp-arg", action="append", default=[], help="MCP servers: an argument for the server (repeat)")
+    p.add_argument("--retry-hints", action="store_true", help="put conditions.retry and conditions.rulesId in the verdict")
     p.add_argument("--job-baseline", help="release-diff rules: a job's baseline object as JSON ({\"version\", "
                                           "\"approved\": true}; see docs/QUARANTINE.md)")
     p.add_argument("--launch", help="MCP servers: a job's launch object as JSON ({\"args\", \"env\", \"source\", "
@@ -1295,6 +1296,9 @@ def build_parser() -> argparse.ArgumentParser:
                                            "subjects in this directory, served from the local test registry "
                                            "(e.g. tests/fixtures/quarantine)")
     _rules_arguments(p)
+    p.add_argument("--retry-hints", action="store_true",
+                   help="put conditions.retry on each not_run verdict and conditions.rulesId on every verdict, and send "
+                        "rulesId with each claim (the consumer's verifier must accept them first)")
     p.add_argument("--baseline-cache", help="release-diff rules: the worker's store of previous versions' observed "
                                             "signals (default: <out>/baseline-cache)")
     p.set_defaults(func=cmd_quarantine_worker)
