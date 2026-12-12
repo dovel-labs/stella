@@ -177,8 +177,76 @@ def rules_digest() -> str:
     return digest.hexdigest()[:16]
 
 
+class CorruptRecord(ValueError):
+    """A first-seen record that exists but cannot be read as one (truncated, malformed, the wrong shape)."""
+
+
+def write_atomic(path: Path, data: str | bytes) -> None:
+    """Write `data` to `path` through a temporary file in the same directory and a rename: a reader sees the old file
+    or the whole new one, never part of one. A failed write (a full disk) leaves no temporary file behind."""
+    path = Path(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(data.encode("utf-8") if isinstance(data, str) else data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _strings(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(x, str) for x in value)
+
+
+def _count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def entry_problem(entry: Any, key: dict[str, str]) -> str | None:
+    """Why a stored entry cannot be used as the record for `key` (wrong schema or key, a field of the wrong type), or
+    None. Everything the release-diff rules read from an entry is checked here, so a damaged file is a miss."""
+    if not isinstance(entry, dict) or entry.get("schema") != SCHEMA or entry.get("key") != key:
+        return "not an entry for this key"
+    if not isinstance(entry.get("installed"), bool) or not _strings(entry.get("harm")):
+        return "installed or harm malformed"
+    signals = entry.get("signals")
+    if not isinstance(signals, list) or not all(isinstance(s, dict) and _strings(s.get("sig")) and len(s["sig"]) >= 3
+                                                and _count(s.get("bytes")) for s in signals):
+        return "signals malformed"
+    if not isinstance(entry.get("runId"), str) or not _strings(entry.get("reasons", [])):
+        return "runId or reasons malformed"
+    for field in ("verdict", "decidedBy", "published"):
+        if entry.get(field) is not None and not isinstance(entry[field], str):
+            return f"{field} malformed"
+    if entry.get("mcp") is not None and not isinstance(entry["mcp"], dict):
+        return "mcp malformed"
+    return None
+
+
+def first_seen_problem(data: Any) -> str | None:
+    """Why a first-seen record is malformed, or None: {signature key: {"version", "published"?, "verdict"?}}."""
+    if not isinstance(data, dict):
+        return "not an object"
+    for k, v in data.items():
+        if not isinstance(v, dict) or not isinstance(v.get("version"), str):
+            return "an item is malformed"
+        if any(v.get(f) is not None and not isinstance(v[f], str) for f in ("published", "verdict")):
+            return "an item is malformed"
+    return None
+
+
 class Cache:
-    """The worker's store of observed signatures, one JSON file per entry under `root` (no secrets in it)."""
+    """The worker's store of observed signatures, one JSON file per entry under `root` (no secrets in it).
+
+    A file's name is the SHA-256 of its whole key (ecosystem, name, version, kind, image, rules version, rules
+    identifier), so nothing a package names (a `/`, `@`, `..`, a long string) reaches a path, and an entry is only ever
+    read for the key it was written under (the key is stored in it and compared). Writes are atomic (write_atomic)."""
 
     def __init__(self, root: Path):
         self.root = Path(root)
@@ -192,13 +260,13 @@ class Cache:
         return self.root / (hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest() + ".json")
 
     def get(self, key: dict[str, str]) -> dict[str, Any] | None:
+        """The entry for `key`, or None: missing, unreadable, truncated or malformed is a miss (and the next run of that
+        release replaces it)."""
         try:
             entry = json.loads(self._path(key).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        if not isinstance(entry, dict) or entry.get("schema") != SCHEMA or entry.get("key") != key:
-            return None
-        return entry
+        return None if entry_problem(entry, key) else entry
 
     def put(self, key: dict[str, str], run_id: str, installed: bool, harm: list[str], signals: list[dict[str, Any]],
             verdict: str | None = None, reasons: list[str] | None = None, decided_by: str | None = None,
@@ -210,12 +278,8 @@ class Cache:
                  "verdict": verdict, "reasons": sorted(set(reasons or [])), "decidedBy": decided_by,
                  "published": published, **({"mcp": mcp} if mcp else {})}
         self.root.mkdir(parents=True, exist_ok=True)
-        path = self._path(key)
-        tmp = path.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(entry, sort_keys=True, indent=1) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        write_atomic(self._path(key), json.dumps(entry, sort_keys=True, indent=1) + "\n")
         return entry
-
 
     def _ledger(self, ecosystem: str, name: str, kind: str, image: str) -> Path:
         key = {"ecosystem": ecosystem, "name": name, "kind": kind, "image": image, "rules": release_diff.RULES_ID,
@@ -224,27 +288,45 @@ class Cache:
 
     def first_seen(self, ecosystem: str, name: str, kind: str, image: str) -> dict[str, dict[str, Any]]:
         """{signature key: {"version", "published", "verdict"}}: the release in which the worker saw each signature of
-        this package appear as new (a reason, raising review)."""
+        this package appear as new (a reason, raising review). {} when there is no record yet.
+
+        A record that exists but is damaged is not a miss: reading it as empty would let signatures the worker saw appear
+        stand under the `approval` policy. It is moved aside (`.corrupt` beside it, kept) and CorruptRecord is raised, so
+        this release is decided without the release-diff rules; the next one starts a new record, as after deleting the
+        cache."""
+        path = self._ledger(ecosystem, name, kind, image)
         try:
-            data = json.loads(self._ledger(ecosystem, name, kind, image).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
             return {}
-        return data if isinstance(data, dict) else {}
+        except OSError as exc:
+            raise CorruptRecord("the first-seen record could not be read") from exc
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if first_seen_problem(data) is not None:
+            try:
+                os.replace(path, path.with_name(path.name + ".corrupt"))
+            except OSError:
+                pass
+            raise CorruptRecord("the first-seen record is damaged")
+        return data
 
     def record_first_seen(self, ecosystem: str, name: str, kind: str, image: str, keys: list[str], version: str,
                           published: str | None, verdict: str) -> None:
         if not keys:
             return
-        data = self.first_seen(ecosystem, name, kind, image)
+        try:
+            data = self.first_seen(ecosystem, name, kind, image)
+        except CorruptRecord:
+            data = {}  # moved aside by first_seen; a new record starts here
         for k in keys:
             old = data.get(k)
             if old is None or (published and old.get("published") and published < old["published"]):
                 data[k] = {"version": version, "published": published, "verdict": verdict}
         self.root.mkdir(parents=True, exist_ok=True)
-        path = self._ledger(ecosystem, name, kind, image)
-        tmp = path.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(data, sort_keys=True, indent=1) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        write_atomic(self._ledger(ecosystem, name, kind, image), json.dumps(data, sort_keys=True, indent=1) + "\n")
 
 
 def sig_key(signal: dict[str, Any]) -> str:
@@ -274,7 +356,8 @@ def _time(text: str | None) -> datetime | None:
 
 def version_key(version: str) -> tuple[int, ...]:
     """A release's numeric parts, for "older than the release under test" within its own line (1.10.0 > 1.9.1)."""
-    return tuple(int(n) for n in re.findall(r"\d+", version.split("+", 1)[0].split("-", 1)[0])[:6])
+    # each part read from at most 18 digits: a registry's version string is not ours, and int() refuses over 4300
+    return tuple(int(n[:18]) for n in re.findall(r"\d+", version.split("+", 1)[0].split("-", 1)[0])[:6])
 
 
 def aged_candidates(history: list[dict[str, Any]] | None, version: str, age_days: int
