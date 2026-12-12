@@ -90,6 +90,10 @@ Tick items here as they land. Each milestone ends with a commit and push.
 - [ ] Run an agent with a skill, behind a flag: needs the agent runtime's model egress joined to the detonation network, and costs model calls per release
 - [x] Read `requires-python` and carry more CPython versions: 3.10, 3.11, 3.13 and 3.14 beside 3.12 in the image (v3); the newest minor a release's requires-python admits makes its venv (the newest with a wheel of the release, when it ships some), 3.12 otherwise (said in the limitations; installed with `--ignore-requires-python` when no minor is admitted); skills follow their pyproject.toml and PEP 723 metadata; `conditions.runtime.python` (live: sphinx 9.2.0 on 3.14, tensorflow-io-gcs-filesystem 0.31.0 on 3.11)
 - [x] Run against Darwin Cloud's real worker API (staging `https://api.staging.dovellabs.si`: claims, detonations and signed verdicts accepted 201)
+- [x] Release-diff rules (`--rules release-diff`, `--shadow-rules`): suspicious-only signals compared with the previous version's under the same image and rules (a worker-owned signature cache, else a run of the previous version), only new ones raise review, standing ones and static notes in an optional `releaseDiff` block; static findings only for what is new or changed; an inert new file in the release's own files is a note. Classic stays the default
+- [ ] Release-diff rules decide in production: after the consumer's verifier accepts `releaseDiff` and `conditions.launch`, and a side-by-side period in the shadow
+- [x] MCP launch: a job's optional `launch` (arguments, declared variable names planted as the server's own secrets, transport), the fallback invocations `mcp`, `stdio`, `--stdio`, a non-stdio transport run as a package, and a server that did not answer described from exit code and timing (`conditions.launch`)
+- [x] Large archives read within bounds (members, bytes read, bytes walked) instead of refused, the left-out part in the limitations; a `not_run` without an artifact names its cause
 
 ## Later
 - Private sealed runs as a self-serve job queue (today: Lab cohorts, run by the publisher)

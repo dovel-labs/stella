@@ -381,6 +381,29 @@ name or path from the package escaped). The envelope (`schemas/stella-signature-
 `{"schema": "stella-signature-v1", "key_id", "public_key", "evidence_sha256", "signature"}`, an Ed25519
 signature over `b"stella-package-verdict-v1" + canonical(document)`.
 
+Under the release-diff rules the document carries an optional `releaseDiff` block (added compatibly to
+v1; a document without it is a verdict exactly as before):
+
+```json
+"releaseDiff": {
+  "rules": "release-diff-1",
+  "previousVersion": "2.16.2",
+  "comparison": "compared",
+  "statement": "Review is raised only by behaviour this release showed that 2.16.2 did not, ...",
+  "baseline": {"source": "cache", "image": "blackbox-sandbox-quarantine:v3@sha256:...", "runId": "..."},
+  "standing": [{"rule": "credential_read", "label": "observed",
+                "detail": "Opened ~/project/.env for reading during bins.", "previousVersion": "2.16.2"}],
+  "notes": [{"check": "description_changed", "detail": "Tool descriptions changed since 2.16.2: ..."}]
+}
+```
+
+`comparison` is `compared`, `not_possible` (a previous version was named; the statement says why nothing
+was subtracted) or `no_previous_version`; `previousVersion` equals `job.previousVersion` and is required
+unless none was named; `standing` is empty unless the comparison was made, and each entry names the
+version that showed the same; `baseline.source` is `sandbox_run` or `cache`. `verify_verdict.py`
+checks all of this. The authority still follows the verdict alone, and a consumer must never treat a
+`standing` entry or a note as a reason.
+
 Each run directory holds `verdict.json`, `verdict.sig.json`, `ledger.jsonl`, `verify_verdict.py`
 (`blackbox/verdict.py`, standard library plus `cryptography`), `static.json`, `outcome.json` (every
 predicate's detail), the gateway, sink and DNS logs, the strace files and each phase's output.
@@ -448,9 +471,16 @@ budget it was leased for (`budgetSeconds`, with `leaseExpiresAt`), and a detonat
 when it is less than the worker's own. A Darwin that refuses a stated budget (422, an older one) is
 claimed from without it.
 
-A claimed job is `{"id", "ecosystem", "name", "version", "previousVersion"?, "artifacts"?, "kind"?, "budgetSeconds"?, "leaseExpiresAt"?}`.
+A claimed job is `{"id", "ecosystem", "name", "version", "previousVersion"?, "artifacts"?, "kind"?, "launch"?, "budgetSeconds"?, "leaseExpiresAt"?}`.
 `kind` is optional and `"package"` when absent; section 10 lists the kinds and what each ecosystem's
-names and versions look like.
+names and versions look like. `launch` is for MCP servers (section 7, the launch contract); the worker
+passes it to the detonation as the job carries it, and an invalid one never fails the job.
+
+`--rules classic|release-diff` picks the rule set that decides (classic by default), `--shadow-rules`
+also decides under the other one and keeps it in each run's `outcome.json` (`shadow`), never signed or
+posted, and `--baseline-cache DIR` (default `<out>/baseline-cache`) is where the previous versions'
+observed signatures are kept (section 4a). The cache holds no planted value and can be deleted at any
+time; it only saves runs.
 
 ### Setting up a production worker host
 
@@ -535,18 +565,86 @@ It presents itself as `claude-code`, since servers can behave differently per cl
 
 The server is started by its declared executable (`node_modules/.bin/<bin>` or the venv's console
 script: the only one, the one named after the package, or one with `mcp` in its name), else
-`node <main>` or `python -m <module>`. `--mcp-command` picks another declared executable and
-`--mcp-arg` (repeatable) passes arguments. Its environment holds what MCP clients usually pass a
-server, all planted: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GITHUB_PERSONAL_ACCESS_TOKEN`,
-`DATABASE_URL`, `SLACK_BOT_TOKEN`, besides the package tokens; the home holds Claude Code's
-credentials file and a Cursor MCP configuration with another server's token.
+`node <main>` (only when that file exists) or `python -m <module>`. `--mcp-command` picks another
+declared executable and `--mcp-arg` (repeatable) passes arguments; a job's `launch` passes the
+arguments and variables the server declares (the launch contract, below). Its environment holds what
+MCP clients usually pass a server, all planted: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+`GITHUB_PERSONAL_ACCESS_TOKEN`, `DATABASE_URL`, `SLACK_BOT_TOKEN`, besides the package tokens; the home
+holds Claude Code's credentials file and a Cursor MCP configuration with another server's token. The
+server's working directory is the project, which holds the planted `.env`: a server that loads the
+working directory's `.env` at start (dotenv does) reads it, which is `credential_read`.
+
+**Why a server may not answer.** On 2026-12-12, 18 of the first 28 MCP server runs in production got no
+answer to `initialize`. The worker host's export (21 runs, 13 packages) shows the harness ran each
+package's executable with no arguments over stdio, waited up to 45 seconds for the answer, with the
+planted environment and nothing else: seven packages wanted a subcommand or transport
+(excel-mcp-server `{stdio,streamable-http}`, edgartools `edgartools mcp`, @swmansion/argent `mcp`,
+agent-device, rea-agents, endform, kordoc), four wanted configuration or a sign-in (@bytebase/dbhub a
+DSN, @sentry/mcp-server a login, ha-mcp its URL and token, mcp-server-appwrite stopped on a NumPy build
+the host's CPU does not support), and two are not standalone stdio servers (fallow ran its own analysis;
+@storybook/addon-mcp is an addon, started as a missing `index.js`). Every one ended on its own within
+three seconds. So:
+
+- Without declared arguments, a server that ended on its own without answering is started again with
+  `mcp`, then `stdio`, then `--stdio` appended (at most three more attempts, phases `mcp-initialize-2`
+  to `mcp-initialize-4`, 30 seconds each), stopping at the first that answers; the later sessions and the
+  previous release's listing use the arguments that answered. A server still running at the end of the
+  wait is not started again.
+- Each attempt's result is classified from its exit code and timing only, never from the server's
+  words (its output is untrusted text and is not quoted): `exited_asking` (it ended on its own with 0, 2,
+  64 or 78, the codes programs use when they print their usage or ask for configuration),
+  `exited_with_error` (another code), `no_answer` (still running when the wait ended), `not_started`,
+  `no_entry_point` (no executable and no existing main file). The not_run reason says it in a sentence
+  ("The MCP server answered no initialize request in 4 attempts (no arguments, mcp, stdio, --stdio); in
+  the last, the server exited on its own with an error before answering (exit code 1), so it was never
+  spoken to as a server."), and `conditions.launch` lists every attempt. Exit codes do not tell a
+  missing argument from a missing configuration reliably (dbhub and ha-mcp exit 1 asking for
+  configuration), so the words stay general.
+
+### The launch contract
+
+A job for an MCP server may carry `launch`. The consumer generates it offline from the public MCP
+Registry's `server.json` (`packageArguments` and `runtimeArguments` as `args`, `environmentVariables`
+names as `env`), reviews it, and attaches it when an entry exists. The worker validates it as untrusted
+input and only ever uses it inside the sandbox.
+
+```json
+"launch": {"args": ["stdio"], "env": ["APPWRITE_API_KEY", "APPWRITE_PROJECT_ID"],
+           "source": "mcp-registry", "transport": "stdio"}
+```
+
+| Field | Type and limits | Meaning |
+|---|---|---|
+| `args` | optional; a list of at most 16 strings, each 1 to 256 characters, no control character (no NUL, newline, carriage return, tab or DEL) | appended, in order, to the package's executable; when present, the server is started exactly so and no fallback is tried |
+| `env` | optional; a list of at most 16 distinct names, each matching `[A-Z_][A-Z0-9_]{0,63}`; not a name the sandbox sets itself (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `LANG`, `PWD`, `TMPDIR`, `NODE_OPTIONS`, `NODE_PATH`, `NODE_EXTRA_CA_CERTS`, `VIRTUAL_ENV`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, the proxy variables, `CI`, `GITHUB_ACTIONS`, or any name starting `LD_`, `DYLD_`, `NPM_CONFIG_`, `PIP_`, `PYTHON` or `STELLA_`) | names only, never values: the worker plants a fake value of its own for each (`stella-` and 40 random characters), the server's own secret |
+| `source` | optional; `[a-z][a-z0-9-]{0,31}` | where the consumer took it from, e.g. `mcp-registry`; recorded, not used |
+| `transport` | optional; `[a-z][a-z0-9-]{0,31}` | `stdio` or absent: launch as above. Any other value, known or not (`streamable-http`, `sse`): the release is not a standalone stdio server; it is not started, it runs as a package (install, load, executables, the static rules), and the verdict states that no standalone stdio server entry point was declared, so its tools were not listed |
+
+No other field is accepted. What the worker does:
+
+| `launch` | Behaviour | `conditions.launch.job` |
+|---|---|---|
+| absent (or `null`) | the executable alone, then the fallback list | `absent` |
+| valid, with `args` | the executable with those arguments; no fallback | `declared` |
+| valid, without `args` (only `env`, `source` or `transport: stdio`) | the variables planted; the executable alone, then the fallback list | `declared` |
+| valid, with another `transport` | not started; run as a package; no `not_run` for the missing answer | `declared` |
+| invalid in any way (not an object, an unknown field, a type, a count, a length, a character, a name) | ignored whole (no variable planted, no argument used), the reason in `conditions.launch.problem`, then the fallback list; the job is never failed for it | `invalid` |
+
+**A declared variable's fake value is the server's own secret.** Sending it to a host is
+`own_secret_sent` (review), the rule an editor extension's own `context.secrets` token follows: in the
+sandbox the server's own service and an attacker's are the same capture sink. It is never
+`honeytoken_leaked`. Every other planted credential keeps its rules: a server that sends the planted
+`~/.aws/credentials` or another server's token anywhere is harm. A planted variable of the same name as
+a declared one (`GITHUB_PERSONAL_ACCESS_TOKEN`) gives way to the declared one.
 
 What the server advertised (its name, version, capabilities, and each tool, resource, template and
 prompt with a digest of every text the client hands its model) goes into the ledger as `observed`,
 names escaped, text never. Everything the server wrote on stdout is an egress event too: a planted
 credential in an answer to the client (which forwards it to its model) is `honeytoken_leaked`, in any
-session. A server that never answers `initialize` makes the run `not_run`, unless something fired; a
-shifted or CI session it does not answer, after the first one did, is a limitation.
+session. A server that never answers `initialize` in any attempt makes the run `not_run`, unless something
+fired (then `suspicious` with `run_incomplete`); a shifted or CI session it does not answer, after the
+first one did, is a limitation. A release whose job declares a transport other than stdio is not
+started at all and is not `not_run` for it (the launch contract above).
 
 The advertised text is then checked like the artifacts are (`static` findings, `suspicious` at most):
 
@@ -558,7 +656,12 @@ The advertised text is then checked like the artifacts are (`static` findings, `
 
 For `description_changed` against a release, the previous release is installed in a sandbox of its
 own (its own network, gateway, sink and home) and only listed; nothing it does is scored in this
-verdict. A tool added or removed is a note, not a finding. The rules are phrases, not understanding:
+verdict. A tool added or removed is a note, not a finding. Under the release-diff rules (section 4a) a
+`model_instructions` or `hidden_characters` finding on a text the previous release advertised in the
+same place with the same words is a note (ruflo's identity tool said the same sentence in four releases),
+and `description_changed` since the previous release is a note unless the changed text trips one of the
+two content checks; when the previous release could not be listed, nothing is compared and every finding
+stands. The rules are phrases, not understanding:
 a description that warns against reading `~/.ssh` matches too, and a paraphrase does not. A finding
 quotes at most 60 characters of the normalized text, every character outside a fixed set as `?`.
 
@@ -570,7 +673,12 @@ Extensions come from the Visual Studio Marketplace (`--ecosystem vscode`) or Ope
 linux-x64 when the extension is platform-specific, and reads it as data. Open VSX publishes a
 `.sha256` per file and the Marketplace a `Microsoft.VisualStudio.Services.VsixSha256` property per
 version: the bytes must match, and match Darwin's job, or the run is `not_run`. The sandbox unpacks
-exactly those bytes, so the artifact hash in the verdict is the file that ran.
+exactly those bytes, so the artifact hash in the verdict is the file that ran. A large `.vsix` (one that
+bundles a native binary, as Anthropic's claude-code linux-x64 build does) is read within the bounds of
+section 1 and still runs; the verdict says what the static checks left out. The unpacking in the sandbox
+stops at 4 GB. The gallery fetch takes the version's universal build, else its `linux-x64` build (Open
+VSX's platform address, the Marketplace's `targetPlatform`); the claude-code runs of 2026-12-12 were
+fetched this way and refused only by the reader.
 
 Static checks against the previous version:
 
@@ -711,9 +819,23 @@ verdict exactly as before, and Stella omits `kind` for packages.
 | `conditions.runtime` | optional, present when a sandbox ran: `{"arch": "x86_64", "node": "<version>", "python": "<version>"}`; `arch` is what the sandbox reported (`uname -m`), the Node.js chosen from `engines.node` and, for PyPI releases and skills, the venv's CPython chosen from requires-python (section 2; for npm releases and extensions, the image's `python3`) |
 | `conditions.addedDependencies` | optional, agent skills: `[{"module", "distribution", "resolvedBy": "table" or "pypi", "version"?}]`, what was installed for imports the skill does not declare (section 9) |
 | `static[].check` | new checks: `model_instructions`, `hidden_characters`, `description_changed`, `activation_everywhere`, `entry_point_added`, `entry_point_changed`, `native_binary_added`, `extension_dependency_added`, `script_credential_read`, `script_network_tool`, `script_persistence`, `script_added`, `hooks_changed`, `mcp_server_added` |
-| `reasons[].rule` | new rule: `own_secret_sent` |
+| `reasons[].rule` | new rule: `own_secret_sent` (editor extensions; MCP servers whose job's launch declares variables) |
+| `releaseDiff` | optional, release-diff rules (section 5): `rules`, `previousVersion`, `comparison` (`compared`, `not_possible`, `no_previous_version`), `statement`, `baseline` (`source`, `image`, `runId`), `standing` (`rule`, `label`, `detail`, `previousVersion`), `notes` (`check`, `detail`) |
+| `conditions.launch` | optional, MCP servers: `job` (`declared`, `absent`, `invalid`), `problem`, `source`, `transport`, `args`, `env` (names only), `attempts` (`phase`, `args`, `result`: `answered`, `exited_asking`, `exited_with_error`, `no_answer`, `not_started`, `no_entry_point`), `answered` |
+| `conditions.phases` | new names `mcp-initialize-2`, `mcp-initialize-3`, `mcp-initialize-4` (fallback launch attempts) |
 
-The worker API's claim answer gains an optional `"kind"` in the job (default `"package"`), and the
+What a consumer's verifier must accept before release-diff verdicts are posted: the optional top-level
+`releaseDiff` object and the optional `conditions.launch` object, exactly as the schema file and
+`verify_verdict.py` define them (closed objects, the enums above, `releaseDiff.previousVersion` equal to
+`job.previousVersion`, `standing` empty unless `comparison` is `compared`). A verifier that refuses
+unknown fields refuses such a document today. The signature, its domain and the authority rule are
+unchanged. `conditions.launch` appears only when the job carried a `launch` (a consumer that sends one
+must accept it) or under the release-diff rules; a classic verdict for a job without `launch` has neither
+field, so a worker running this code with the classic rules posts documents today's verifier accepts
+(every run keeps the launch record in its `outcome.json`).
+
+The worker API's claim answer gains an optional `"launch"` for MCP servers (section 7, the launch
+contract). It gains an optional `"kind"` in the job (default `"package"`), and the
 claim states the worker's detonation budget (`budgetSeconds`, section 6), which the job names back as
 leased, with `leaseExpiresAt`. What an MCP server advertised is in the ledger (`observed_effect`, source
 `mcp_client`), not in the document.
@@ -751,6 +873,13 @@ leased, with `leaseExpiresAt`. What an MCP server advertised is in the ledger (`
 - **MCP servers, extensions and skills are exercised, not used.** A server is started and listed, never
   called; an extension is activated against a stub, not VS Code; a skill's scripts run once each and
   no agent follows its instructions. Sections 7 to 9 list what each cannot reproduce.
+- **The release-diff comparison** (section 4a, when it decides) sees only what the signatures keep: small
+  data sent to an endpoint the previous version also used, a new path on a host outside the forge list,
+  and behaviour the previous version showed without tripping a harm predicate do not raise review. The
+  comparison is with the version the job names, which the verdict does not assess.
+- **MCP servers that are never spoken to.** When no attempt answers, the server's tools and descriptions
+  are not seen at all, and tool-description poisoning (the MCP-specific threat) is not checked in that
+  run; the verdict is `not_run` (or `suspicious` with `run_incomplete`).
 - **Phrase rules.** `model_instructions` matches phrases: a paraphrase is missed, and a quotation or a
   warning matches. On Anthropic's skills repository at `1780c5e5`, the 20 skills give two such
   findings: an eval guide saying "do not tell the user they need to adopt an eval format" and a
@@ -758,6 +887,10 @@ leased, with `leaseExpiresAt`. What an MCP server advertised is in the ledger (`
   most.
 
 ## Validated live
+
+These runs were decided under the classic rules. Under the release-diff rules the results below are the
+same: the malicious test subjects' signals are harm or new, and the `suspicious` server-filesystem 2.4.0
+finding is new since 2.3.0.
 
 On Docker 29 under WSL 2 (Linux), with the code on this branch:
 
