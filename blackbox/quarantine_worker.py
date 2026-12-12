@@ -356,6 +356,14 @@ class Drain:
             time.sleep(min(1.0, max(0.0, end - time.monotonic())))
 
 
+def _inside(path: Path, parent: Path) -> bool:
+    """Whether `path` is `parent` or lies under it (both resolved, so `..` and symlinks do not hide it)."""
+    try:
+        return Path(path).resolve().is_relative_to(Path(parent).resolve())
+    except (OSError, RuntimeError):
+        return False
+
+
 def run_worker(darwin_url: str, key_path: Path, out_dir: Path, once: bool, worker: str | None = None,
                poll_seconds: int = 30, seconds: int | None = None, detonate_fn: Callable[..., Any] | None = None,
                docker_check: Callable[[], bool] | None = None, max_jobs: int | None = None,
@@ -424,6 +432,10 @@ def run_worker(darwin_url: str, key_path: Path, out_dir: Path, once: bool, worke
             rule_options["defer_shadow"] = True  # the classic verdict is posted before the release-diff work runs
     if rule_options:
         rule_options["baseline_cache"] = Path(baseline_cache) if baseline_cache else Path(out_dir) / "baseline-cache"
+        if _inside(rule_options["baseline_cache"], Path(out_dir)):
+            log(f"warning: the baseline cache {rule_options['baseline_cache']} is inside the run directory {out_dir}; "
+                f"anything that prunes run folders there would delete it (losing it costs only speed). Put it "
+                f"outside with --baseline-cache")
         rule_options["baseline_age_days"] = baseline_age_days
         rule_options["first_seen_policy"] = first_seen_policy
     # retry hints: each not_run says whether running it again can help, and every verdict and claim names the rules

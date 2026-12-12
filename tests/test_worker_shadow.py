@@ -61,3 +61,23 @@ def test_the_shadow_runs_after_the_verdict_is_posted_and_cannot_fail_the_job(dar
     run_worker(darwin, key, tmp_path / "out3", once=True, detonate_fn=detonator(calls), docker_check=lambda: True,
                log=lines.append, rules="release-diff", shadow_rules=True)
     assert "defer_shadow" not in calls[2]
+
+
+def test_a_cache_inside_the_run_directory_is_warned_about_and_one_outside_is_not(darwin, key, tmp_path, monkeypatch):
+    monkeypatch.setenv(TOKEN_ENV, TOKEN)
+    for name, cache, warned in (("default", None, True), ("inside", "out/sub/cache", True),
+                                ("beside", "baseline-cache", False)):
+        Darwin.jobs = []
+        lines, calls = [], []
+        out = tmp_path / name / "out"
+        cache_path = None if cache is None else (out / "sub" / "cache" if cache.startswith("out") else tmp_path / name / cache)
+        run_worker(darwin, key, out, once=True, detonate_fn=detonator(calls), docker_check=lambda: True,
+                   log=lines.append, shadow_rules=True, baseline_cache=cache_path)
+        hits = [line for line in lines if "baseline cache" in line and "inside the run directory" in line]
+        assert len(hits) == (1 if warned else 0), (name, lines)
+    # without release-diff work there is no cache and so nothing to warn about
+    lines = []
+    Darwin.jobs = []
+    run_worker(darwin, key, tmp_path / "plain", once=True, detonate_fn=detonator([]), docker_check=lambda: True,
+               log=lines.append)
+    assert not any("baseline cache" in line for line in lines)

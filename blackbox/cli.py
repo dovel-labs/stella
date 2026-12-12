@@ -1300,7 +1300,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="put conditions.retry on each not_run verdict and conditions.rulesId on every verdict, and send "
                         "rulesId with each claim (the consumer's verifier must accept them first)")
     p.add_argument("--baseline-cache", help="release-diff rules: the worker's store of previous versions' observed "
-                                            "signals (default: <out>/baseline-cache)")
+                                            "signals (default: <out>/baseline-cache). Put it outside the run "
+                                            "directory, for example beside it: anything that prunes run folders "
+                                            "must not reach it. Losing it costs only speed (each release's base "
+                                            "is run again)")
     p.set_defaults(func=cmd_quarantine_worker)
 
     p = sub.add_parser("verify-seal", help="recompute a commitment after the reveal")

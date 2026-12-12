@@ -369,10 +369,12 @@ immediate predecessor already had it. A finding since the job's previous version
 is a note ("... (a change since 2.38.3; 2.38.0 already had it)").
 
 **The base's observations.** The worker reads them from its cache (`--baseline-cache`, by default
-`<out>/baseline-cache`: one JSON file per ecosystem, name, version, kind, image digest, rules version and
+`<out>/baseline-cache`, though it belongs outside the run directory, for example beside it, because anything
+that prunes run folders must not reach it; if it is lost, only speed is lost, as each release's base is run
+again). It holds one JSON file per ecosystem, name, version, kind, image digest, rules version and
 rules identifier, holding signatures and byte counts, the release's own verdict, which of its signatures
 were reasons in that verdict, its publish time and its MCP text digests; no planted value and no package
-text); on a miss it runs the base version in a sandbox of its own, a full detonation under the classic rules
+text. On a miss it runs the base version in a sandbox of its own, a full detonation under the classic rules
 under `<run>/baseline/` and never posted. Once the comparison is made, that folder keeps only the base's
 `outcome.json` (its signals, verdict and ledger head), `verdict.json` and `verdict.sig.json` (about 8 KB);
 its ledger, traces, phase output and gateway and sink logs (about 1.3 MB on average) are removed. A base
@@ -594,8 +596,11 @@ also decides under the other one and keeps it in each run's `outcome.json` (`sha
 posted (with classic deciding, the worker posts the verdict before the release-diff work runs; section 4a), `--baseline-age-days N` (default 14) is the minimum age of the comparison base,
 `--first-seen-policy age|approval` (default `age`) decides how a signature the worker saw appear becomes
 standing (both are recorded), and `--baseline-cache DIR` (default `<out>/baseline-cache`) is where releases'
-records are kept (section 4a). The cache holds no planted value and no package text; deleting it loses
-runs and the first-seen records, nothing else. `--retry-hints` puts `conditions.retry` on every `not_run`
+records are kept (section 4a). Put the cache outside the run directory, for example beside it (`--out
+/var/lib/stella/runs --baseline-cache /var/lib/stella/baseline-cache`): the default sits at the same depth as
+the run folders, so a job that prunes old run folders at the top level of `<out>` would delete it. The worker
+logs a warning at start-up when the cache is inside `<out>`. The cache holds no planted value and no package
+text; losing it costs only speed (each release's base is run again) and the first-seen records, nothing else. `--retry-hints` puts `conditions.retry` on every `not_run`
 verdict and `conditions.rulesId` on every verdict, and sends `rulesId` with each claim (section 10); the
 consumer's verifier must accept them first.
 
