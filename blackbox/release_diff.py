@@ -66,6 +66,25 @@ def split_static(findings: list[dict[str, Any]], demoted: list[dict[str, Any]], 
     return [dict(f) for f in findings], notes
 
 
+def demote_inert_self_modification(suspicious: list[dict[str, Any]], ctx) -> tuple[list[dict[str, Any]], list[dict]]:
+    """package_self_modified under the release-diff rules: a change to a file that existed, or a new file that can run or
+    be imported (predicates.runnable_reason), stays a reason; a new inert file inside the release's own directory (a
+    marker, a cache entry) is a note. Returns the suspicious results with that predicate recomputed, and the notes."""
+    from blackbox.predicates import _join, self_modification_items
+
+    items = self_modification_items(ctx)
+    kept = [i["line"] for i in items if not i["inert"]]
+    notes = [{"check": "package_self_modified",
+              "detail": f"{i['line']}: a new file that cannot run or be imported, inside the release's own files"}
+             for i in items if i["inert"]]
+    out = []
+    for result in suspicious:
+        if result["predicate"] == "package_self_modified":
+            result = {**result, "true": bool(kept), "detail": _join(kept)}
+        out.append(result)
+    return out, notes
+
+
 def block(previous: str | None, comparison: str, why: str | None, standing: list[dict[str, str]],
           notes: list[dict[str, str]], baseline: dict[str, str] | None = None) -> dict[str, Any]:
     """The verdict's `releaseDiff` block (schemas/stella-package-verdict-v1.schema.json)."""

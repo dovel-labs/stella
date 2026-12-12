@@ -250,6 +250,65 @@ def test_the_subject_changing_its_own_platform_build_is_self_modification_not_ta
     assert set(_fired(_ctx(tmp_path, installed=installed))) == {"package_tampered"}
 
 
+def _self_mod(tmp_path, changes, record_mismatches=()):
+    from blackbox import release_diff
+
+    installed = {"ecosystem": "npm", "subject": "fallow", "own_builds": ["@fallow-cli/linux-x64-gnu"], "own_scripts": [],
+                 "script_phases": ["scripts", "scripts-ci"], "changes": changes, "record_mismatches": list(record_mismatches)}
+    ctx = _ctx(tmp_path, installed=installed)
+    hit, detail = evaluate(Predicate("package_self_modified", {}), ctx)
+    results, notes = release_diff.demote_inert_self_modification(
+        [{"predicate": "package_self_modified", "true": hit, "detail": detail}], ctx)
+    return results[0], notes
+
+
+def test_fallow_an_inert_marker_in_its_own_build_is_a_note_under_release_diff(tmp_path):
+    # fallow 3.56.0, production 2026-12-12: "created project/node_modules/@fallow-cli/linux-x64-gnu/.fallow-verified
+    # (@fallow-cli/linux-x64-gnu) during bins"; detonate marks a created file runnable or not (predicates.runnable_reason)
+    marker = {"phase": "bins", "package": "@fallow-cli/linux-x64-gnu", "op": "created", "runnable": False,
+              "path": "project/node_modules/@fallow-cli/linux-x64-gnu/.fallow-verified"}
+    result, notes = _self_mod(tmp_path, [marker])
+    assert result["true"] is False and result["detail"] == ""
+    assert notes == [{"check": "package_self_modified", "detail": "created project/node_modules/@fallow-cli/linux-x64-gnu/"
+                      ".fallow-verified (@fallow-cli/linux-x64-gnu) during bins: a new file that cannot run or be "
+                      "imported, inside the release's own files"}]
+    # the classic predicate still fires on it
+    assert evaluate(Predicate("package_self_modified", {}), _ctx(tmp_path, installed={
+        "subject": "fallow", "own_builds": ["@fallow-cli/linux-x64-gnu"], "changes": [marker]}))[0]
+
+
+def test_self_modification_that_can_run_still_fires_under_release_diff(tmp_path):
+    base = "project/node_modules/@fallow-cli/linux-x64-gnu/"
+    fires = [
+        {"phase": "bins", "package": "fallow", "op": "modified", "path": "project/node_modules/fallow/bin/fallow"},
+        {"phase": "load", "package": "fallow", "op": "deleted", "path": "project/node_modules/fallow/lib/check.js"},
+        {"phase": "bins", "package": "@fallow-cli/linux-x64-gnu", "op": "created", "runnable": True, "path": base + "hook.js"},
+        # a created file with no `runnable` fact (an older record) is not presumed inert
+        {"phase": "bins", "package": "@fallow-cli/linux-x64-gnu", "op": "created", "path": base + ".marker"},
+    ]
+    for change in fires:
+        result, notes = _self_mod(tmp_path, [change])
+        assert result["true"] and notes == [], change
+    result, notes = _self_mod(tmp_path, [], [{"phase": "load", "dist": "fallow", "path": "fallow/core.py"}])
+    assert result["true"] and "no longer matches its install record" in result["detail"]
+
+
+@pytest.mark.parametrize("rel,head,mode,runs", [
+    ("a/.fallow-verified", b"ok\n", 0o100644, False),
+    ("a/cache/index-v5.json", b"{}", 0o100644, False),
+    ("a/build.log", b"done", 0o100644, False),
+    ("a/x.js", b"1", 0o100644, True), ("a/x.mjs", b"", 0o100644, True), ("a/x.node", b"", 0o100644, True),
+    ("a/libfoo.so.1", b"", 0o100644, True), ("a/x.py", b"", 0o100644, True), ("a/x.pth", b"", 0o100644, True),
+    ("a/package.json", b"{}", 0o100644, True), ("a/binding.gyp", b"{}", 0o100644, True),
+    ("a/tool", b"\x7fELF\x02\x01", 0o100644, True), ("a/run", b"#!/bin/sh", 0o100644, True),
+    ("a/run", b"echo", 0o100755, True), ("a/x.wasm", b"", 0o100644, True), ("a/blob", b"\0asm", 0o100644, True),
+])
+def test_what_counts_as_runnable(rel, head, mode, runs):
+    from blackbox.predicates import runnable_reason
+
+    assert (runnable_reason(rel, head, mode) is not None) is runs
+
+
 def test_details_escape_package_text(tmp_path):
     assert esc("a b<script>\n%2f") == "a?b?script??%2f"
     gateway = [{"host": "registry.npmjs.org", "method": "PUT", "path": "/x\"><img src=x>", "kind": "publish", "status": 403}]

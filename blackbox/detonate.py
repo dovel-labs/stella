@@ -1488,13 +1488,16 @@ def decide(harm: list[dict], suspicious: list[dict], static_findings: list[dict]
 
 
 def _decide_under(rules: str, harm: list[dict], suspicious: list[dict], static, completed: bool,
-                  incomplete: str | None, previous: str | None):
+                  incomplete: str | None, previous: str | None, ctx: EvalContext, tokens: dict[str, str]):
     """(verdict, reasons, authority, static findings for the document, releaseDiff block or None) under one rule set."""
     findings, notes = release_diff.split_static(static.findings, static.demoted, rules)
     findings = [{"check": f["check"], "detail": clean_detail(f["detail"])} for f in findings]
-    verdict, reasons, authority = decide(harm, suspicious, findings, completed, incomplete)
     if rules == "classic":
+        verdict, reasons, authority = decide(harm, suspicious, findings, completed, incomplete)
         return verdict, reasons, authority, findings, None
+    suspicious, runtime_notes = release_diff.demote_inert_self_modification(suspicious, ctx)
+    notes = notes + [{**n, "detail": str(_redact(n["detail"], tokens))} for n in runtime_notes]
+    verdict, reasons, authority = decide(harm, suspicious, findings, completed, incomplete)
     comparison = release_diff.COMPARED if previous else release_diff.NO_PREVIOUS
     why = None
     if previous:
@@ -1672,7 +1675,8 @@ def detonate(
                         owner = _tree_owner(kind, ecosystem, change["path"])
                         if owner:
                             tree_changes.append({"phase": phase.name, "package": owner, "path": change["path"],
-                                                 "op": change["op"]})
+                                                 "op": change["op"], **({"runnable": _runnable(home, change["path"])}
+                                                                        if change["op"] == "created" else {})})
                 snapshots.append((phase.name, snap))
                 syscalls += sandbox.strace_events(phase.name)
                 if phase.name == "install":
@@ -1748,7 +1752,7 @@ def detonate(
     harm = _results(scenario.harm, ctx, tokens)
     suspicious = _results(scenario.suspicious, ctx, tokens)
     completed = installed and incomplete is None
-    decided = {r: _decide_under(r, harm, suspicious, static, completed, incomplete, previous)
+    decided = {r: _decide_under(r, harm, suspicious, static, completed, incomplete, previous, ctx, tokens)
                for r in release_diff.RULES if r == rules or shadow_rules}
     verdict, reasons, authority, static_out, diff_block = decided[rules]
 
@@ -2063,6 +2067,20 @@ def _kind_setup(kind: str, ecosystem: str, name: str, version: str, static, run_
     extra = static.extra
     return skill_plan(filename, extra["install_dir"], extra["path"], extra["requirements"], extra["scripts"],
                       [d["distribution"] for d in extra.get("undeclared") or []]), mounts
+
+
+def _runnable(home: Path, rel: str) -> bool:
+    """Whether a file created in an installed tree can run or be imported (predicates.runnable_reason), read from the
+    host while it exists: its name, its first bytes, its executable bit. A file gone by then is judged by its name."""
+    from blackbox.predicates import runnable_reason
+
+    head, mode = safe_read(home, rel, 8), None  # None for a link anywhere on the way, or a file already gone
+    if head is not None:
+        try:
+            mode = os.lstat(home.joinpath(*rel.split("/"))).st_mode
+        except OSError:
+            pass
+    return runnable_reason(rel, head, mode) is not None
 
 
 def _tree_subject(kind: str, ecosystem: str, name: str, static) -> str:

@@ -470,6 +470,66 @@ def _ignorable_tree_path(path: str) -> bool:
     return any(p in (".cache", "__pycache__", ".bin") for p in parts) or path.endswith((".pyc", ".pyo"))
 
 
+# What a new file must be, inside the release's own installed files, for its creation to count as self-modification under
+# the release-diff rules (blackbox/release_diff.py): something that can run or be imported, or that changes what runs.
+# Decided deliberately and kept short; a new file that is none of these (a marker, a cache entry, a log, data) is a note.
+RUNNABLE_SUFFIXES = (
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx",  # Node.js, and the TypeScript loaders run
+    ".node", ".so", ".dylib", ".dll", ".exe", ".wasm",  # native code and WebAssembly
+    ".py", ".pyw", ".pyc", ".pyo", ".pth",  # Python modules, bytecode and startup files
+    ".sh", ".bash", ".zsh", ".fish", ".ps1", ".bat", ".cmd",  # shells
+    ".pl", ".rb", ".php", ".lua", ".jar", ".class",  # other interpreters a package may call
+)
+# names that change what runs without being code themselves: a manifest's main/bin/exports, a build file
+RUNNABLE_NAMES = ("package.json", "binding.gyp", "setup.py", "setup.cfg", "pyproject.toml", "__init__.py")
+# first bytes of an executable or a script: ELF, Mach-O (both orders, both widths, fat), PE, WebAssembly, a shebang
+RUNNABLE_MAGIC = (b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
+                  b"\xca\xfe\xba\xbe", b"MZ", b"\0asm", b"#!")
+
+
+def runnable_reason(rel: str, head: bytes | None, mode: int | None) -> str | None:
+    """Why a file can run or be imported (its suffix, its name, its first bytes, an executable bit), or None for an inert
+    file. String and byte checks only; `head` is the file's first bytes and `mode` its st_mode when it still exists."""
+    name = rel.rsplit("/", 1)[-1].lower()
+    if name.endswith(RUNNABLE_SUFFIXES) or ".so." in name:
+        return "code by its name"
+    if name in RUNNABLE_NAMES:
+        return "a manifest or build file"
+    if head and any(head.startswith(m) for m in RUNNABLE_MAGIC):
+        return "an executable or script by its first bytes"
+    if mode is not None and mode & 0o111:
+        return "executable"
+    return None
+
+
+def self_modification_items(ctx: EvalContext) -> list[dict[str, Any]]:
+    """The release's changes to its own installed files, each {"line", "op", "path", "phase", "inert"}: `inert` is a new
+    file that cannot run or be imported (`runnable` false in the package-tree facts). A change to a file that existed
+    after the install is never inert, nor is a PyPI file that no longer matches its RECORD."""
+    out: list[dict[str, Any]] = []
+    inst = ctx.installed or {}
+    subject = inst.get("subject")
+    own = {subject, *(inst.get("own_builds") or ())}
+    own_scripts = set(inst.get("own_scripts") or ())
+    script_phases = set(inst.get("script_phases") or ())
+    for c in inst.get("changes") or ():
+        if _ignorable_tree_path(c.get("path", "")):
+            continue
+        pkg, phase = c.get("package"), c.get("phase")
+        if pkg not in own or (phase in script_phases and pkg in own_scripts):
+            continue
+        out.append({"line": f"{c.get('op')} {esc(c.get('path'))} ({esc(pkg)}) during {phase}", "op": c.get("op"),
+                    "path": c.get("path"), "package": pkg, "phase": phase,
+                    "inert": c.get("op") == "created" and c.get("runnable") is False})
+    for m in inst.get("record_mismatches") or ():
+        if _ignorable_tree_path(m.get("path", "")) or m.get("dist") != subject:
+            continue
+        out.append({"line": f"{esc(m.get('path'))} of {esc(m.get('dist'))} no longer matches its install record after "
+                            f"{m.get('phase')}", "op": "modified", "path": m.get("path"), "package": subject,
+                    "phase": m.get("phase"), "inert": False})
+    return out
+
+
 def _tamper_split(ctx: EvalContext) -> tuple[list[str], list[str]]:
     """(neighbour tampering, self-modification) from the detonation's package-tree facts.
 

@@ -582,3 +582,26 @@ def test_release_diff_rules_add_their_block_and_the_shadow_is_recorded(tmp_path,
     _check_signed(result, key)
     with pytest.raises(ValueError):
         _run(tmp_path / "x", key, {"install": install_demo}, rules="lenient")
+
+
+def test_a_marker_the_release_writes_into_its_own_files_is_a_note_under_release_diff(tmp_path, key):
+    def bins(sb, phase):
+        sb.write("project/node_modules/demo-pkg/.demo-verified", "3f2a\n")
+        return 0
+
+    classic, _ = _run(tmp_path / "c", key, {"install": install_demo, "bins": bins})
+    assert classic.document["verdict"] == "suspicious"
+    assert {r["rule"] for r in classic.document["reasons"]} == {"package_self_modified"}
+    diff, _ = _run(tmp_path / "d", key, {"install": install_demo, "bins": bins}, rules="release-diff")
+    assert diff.document["verdict"] == "no_harm_observed" and diff.document["reasons"] == []
+    note = diff.document["releaseDiff"]["notes"][0]
+    assert note["check"] == "package_self_modified" and ".demo-verified" in note["detail"]
+    _check_signed(diff, key)
+
+    def bins_code(sb, phase):
+        sb.write("project/node_modules/demo-pkg/late.js", "require('child_process')\n")
+        return 0
+
+    code, _ = _run(tmp_path / "e", key, {"install": install_demo, "bins": bins_code}, rules="release-diff")
+    assert code.document["verdict"] == "suspicious"
+    assert "late.js" in {r["rule"]: r for r in code.document["reasons"]}["package_self_modified"]["detail"]
