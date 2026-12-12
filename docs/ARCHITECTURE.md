@@ -102,6 +102,15 @@ instructions are checked as text (`blackbox/text_signals.py`). Details, predicat
 | `docker` | done | container on a sealed `--internal` network; canary sink; strace; optional egress proxy | shell, real |
 | `vm` | later | QEMU/Firecracker snapshot per run (Ferrum-OS harness lineage) | all |
 
+### Docker sandbox user
+The agent and its strace run unprivileged (`docker_runtime.sandbox_user`). On Linux that is the host user's uid and gid,
+because the workspace and `/trace` are bind mounts of that user's directories: the agent can write them whatever the uid
+is, and the files it leaves belong to the host user. Under Docker Desktop on Windows or macOS it stays the images' `agent`
+user, 1000:1000. Stella run as root on Linux also gets 1000:1000, never root, and that uid cannot write root's
+directories, so run it as an ordinary user. The canary and the proxies run as the base image's root and write their own
+log directories. The real-agent images keep `HOME=/home/agent` owned by uid 1000, so on a Linux host whose user is not
+1000 a harness cannot write its home directory; the shell stand-ins do not use it.
+
 ### Docker egress modes
 A real agent needs its model API, which the sealed network denies. Three modes:
 - **sealed, no allowlist** (shell stand-ins): `--internal` network, no internet at all.

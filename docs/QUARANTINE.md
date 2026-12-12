@@ -119,7 +119,8 @@ An MCP server is a package and gets these checks; what it advertises is checked 
   It never forwards anything.
 - **The package container** runs once per phase on the sealed network. strace runs as root and writes
   its per-process traces under `/root`, which the package cannot reach; the package itself runs through
-  `setpriv` as uid 1000 with no capabilities, `no_new_privs` and an empty bounding set. The home
+  `setpriv` as the host user's uid and gid (1000 when that is root, or on Windows) with no capabilities,
+  `no_new_privs` and an empty bounding set. The home
   directory is a bind mount the host snapshots between phases, so file changes are observed from
   outside the container.
 
