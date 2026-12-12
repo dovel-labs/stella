@@ -2466,12 +2466,41 @@ def _previous_listing(run_dir: Path, ecosystem: str, name: str, previous: str, r
     """Install the previous release in a sandbox of its own and record what it advertises, for the
     description-change check, on the runtimes this release ran on. Only its listing is used: nothing
     it does is scored in this verdict."""
-    from blackbox import mcp_static
-
     if remaining < 60:
         return None, "the previous release's tools were not listed: the time budget was spent"
     base = run_dir / "previous"
     home = base / "home"
+    try:
+        return _list_previous(base, home, ecosystem, name, previous, registry_dir, test_nonce, remaining, mcp_command,
+                              mcp_args, sandbox_factory, rng, node_major, python, declared_env)
+    except Exception as exc:  # preparing the sandbox failed: the reference listing is optional
+        return None, f"the previous release's tools could not be listed: {type(exc).__name__}"
+    finally:
+        # The previous release's install (a node_modules or a virtualenv, often 300 to 600 MB) is only listed, never
+        # kept: removed on every path. Its driver record and phase output stay.
+        remove_dir_under(home, base)
+
+
+def remove_dir_under(path: Path, parent: Path) -> None:
+    """Remove the directory `path` if it is a real directory directly inside `parent` (resolved), never a link and never
+    anything outside `parent`. Never raises."""
+    try:
+        path, parent = Path(path), Path(parent)
+        if path.is_symlink() or not path.is_dir() or parent.is_symlink():
+            return
+        if path.resolve().parent != parent.resolve():
+            return
+        shutil.rmtree(path, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def _list_previous(base: Path, home: Path, ecosystem: str, name: str, previous: str, registry_dir: Path | None,
+                   test_nonce: str | None, remaining: int, mcp_command: str | None, mcp_args: list[str],
+                   sandbox_factory, rng, node_major: str | None, python: PythonChoice | None,
+                   declared_env: tuple[str, ...] | list[str]) -> tuple[dict[str, Any] | None, str | None]:
+    from blackbox import mcp_static
+
     plants = make_plants(rng, "mcp_server", declared_env)
     prepare_home(home, ecosystem, plants, "mcp_server")
     out = base / "driver"
@@ -2504,9 +2533,14 @@ def _previous_listing(run_dir: Path, ecosystem: str, name: str, previous: str, r
     except Exception as exc:  # the reference listing is optional; the verdict stands without it
         return None, f"the previous release's tools could not be listed: {type(exc).__name__}"
     finally:
-        sandbox.stop()
-        if isinstance(sandbox, DockerSandbox):
-            sandbox.release_files(base)
+        try:
+            sandbox.stop()
+        finally:
+            if isinstance(sandbox, DockerSandbox):
+                try:  # files the containers made as root, handed back so the install can be removed
+                    sandbox.release_files(base)
+                except Exception:
+                    pass
     record = mcp_static.read_record(out / "mcp-list.json")
     if record is None or not mcp_static.advertised(record)["answered"]:
         return None, f"the previous release {esc(previous)} did not answer initialize; descriptions were not compared"
