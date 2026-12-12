@@ -864,6 +864,7 @@ def cmd_detonate(args) -> int:
         keep_home=not args.discard_home, tsa_url=args.tsa, kind=args.kind, mcp_command=args.mcp_command,
         mcp_args=args.mcp_arg, rules=args.rules, shadow_rules=args.shadow_rules,
         baseline_cache=Path(args.baseline_cache) if args.baseline_cache else None,
+        launch=json.loads(args.launch) if args.launch else None,
     )
     doc = result.document
     kind = doc["subject"].get("kind", "package")
@@ -1245,6 +1246,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mcp-command", help="MCP servers: the declared executable to start (default: the only one, the "
                                          "one named after the package, or one with mcp in its name)")
     p.add_argument("--mcp-arg", action="append", default=[], help="MCP servers: an argument for the server (repeat)")
+    p.add_argument("--launch", help="MCP servers: a job's launch object as JSON ({\"args\", \"env\", \"source\", "
+                                    "\"transport\"}; see docs/QUARANTINE.md, the launch contract)")
     p.add_argument("--key", required=True, help="Ed25519 private key that signs the ledger and the verdict")
     p.add_argument("--out", default="quarantine", help="directory for the run (verdict, signature, ledger, logs)")
     p.add_argument("--seconds", type=int, default=1200, help="time budget for the whole detonation")

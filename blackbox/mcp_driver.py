@@ -256,6 +256,15 @@ def run(mode: str, argv: list[str], roots: list[str], seconds: float, hold: floa
             else:
                 session.pump(min(hold, max(0.0, deadline - time.time() - 3)))
     finally:
+        # Whether the server ended on its own before the client closed its stdin (a server that exits asking for
+        # arguments or configuration), as opposed to one still running at the end of the wait (one that never answered).
+        # The host classifies a server that did not answer by this and the exit code only, never by its words.
+        if session.closed:
+            try:
+                proc.wait(2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        record["ended_by_itself"] = proc.poll() is not None
         record["exit"] = session.stop()
         record.update({"server_requests": session.server_requests, "notifications": session.notifications,
                        "messages": session.messages, "junk_lines": session.junk_lines,

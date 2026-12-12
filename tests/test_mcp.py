@@ -292,6 +292,9 @@ def test_server_command_choice(tmp_path):
         "/home/agent/project/node_modules/.bin/helper", "--root", "/p"]
     assert det.mcp_server_command(home, "npm", "srv", "1.0.0", "missing") is None
     sb.write("project/node_modules/lib/package.json", json.dumps({"name": "lib", "main": "./dist/index.js"}))
+    # no such file: no server entry point (@storybook/addon-mcp 11.0.4 was started as `node index.js` and could not be)
+    assert det.mcp_server_command(home, "npm", "lib", "1.0.0") is None
+    sb.write("project/node_modules/lib/dist/index.js", "module.exports = {};\n")
     assert det.mcp_server_command(home, "npm", "lib", "1.0.0") == ["node", "/home/agent/project/node_modules/lib/dist/index.js"]
     sb.write("project/node_modules/bad/package.json", json.dumps({"name": "bad", "main": "../../../etc/x"}))
     assert det.mcp_server_command(home, "npm", "bad", "1.0.0") is None

@@ -9,7 +9,7 @@ Darwin's worker API (bearer token, read from the environment, never argv):
   was leased for (`budgetSeconds`), which the detonation then keeps within. A Darwin that does not take a stated budget
   (HTTP 422) is claimed from without one. A job names `ecosystem`, `name`,
   `version`, optionally `previousVersion` and `artifacts`, and optionally `kind` ("package" when
-  absent; "mcp_server", "ide_extension" or "agent_skill").
+  absent; "mcp_server", "ide_extension" or "agent_skill") and, for an MCP server, `launch` (blackbox/mcp_launch.py).
 - `POST /v1/quarantine/worker/jobs/{id}/verdict` {"document", "signature", "ledger"?} -> 201
 - `POST /v1/quarantine/worker/jobs/{id}/fail` {"reason"} -> 204
 - `GET /v1/quarantine/keys` -> {"keys": [{"keyId", "publicKey"}]}: the verdict keys Darwin pins.
@@ -264,6 +264,9 @@ def process_job(client: DarwinClient, job: dict[str, Any], key_path: Path, out_d
                              previous=job.get("previousVersion") or None, job_id=job_id, job_artifacts=artifacts,
                              seconds=seconds, keep_home=False, kind=job.get("kind", "package"),
                              **({} if test_packages is None else {"test_packages": Path(test_packages)}),
+                             # an MCP server's launch, passed as the job carries it: detonate validates it as untrusted
+                             # input and ignores an invalid one (blackbox/mcp_launch.py), so it never fails the job
+                             **({"launch": job["launch"]} if job.get("launch") is not None else {}),
                              **(rules or {}))
     except Exception as exc:  # no verdict could be produced: tell Darwin, keep the lease honest
         reason = f"detonation failed before a verdict existed: {type(exc).__name__}: {str(exc)[:300]}"

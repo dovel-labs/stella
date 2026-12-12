@@ -233,7 +233,9 @@ def document_errors(doc: Any) -> list[str]:
         out.append("conditions: expected an object")
     else:
         _keys(conditions, ("phases", "seconds", "network", "honeytokens", "image", "stella"),
-              ("runtime", "addedDependencies"), "conditions", out)
+              ("runtime", "addedDependencies", "launch"), "conditions", out)
+        if "launch" in conditions:
+            _launch_errors(conditions["launch"], out)
         added = conditions.get("addedDependencies")
         if "addedDependencies" in conditions:
             if not isinstance(added, list):
@@ -283,6 +285,40 @@ def document_errors(doc: Any) -> list[str]:
     if isinstance(limitations, list) and not limitations:
         out.append("limitations: must say what the run could not see")
     return out
+
+
+LAUNCH_JOB_STATES = ("declared", "absent", "invalid")
+LAUNCH_RESULTS = ("answered", "exited_asking", "exited_with_error", "no_answer", "not_started", "no_entry_point")
+
+
+def _launch_errors(launch: Any, out: list[str]) -> None:
+    where = "conditions.launch"
+    if not isinstance(launch, dict):
+        out.append(f"{where}: expected an object")
+        return
+    _keys(launch, ("job", "attempts"), ("problem", "source", "transport", "args", "env", "answered"), where, out)
+    if launch.get("job") not in LAUNCH_JOB_STATES:
+        out.append(f"{where}.job: expected one of {list(LAUNCH_JOB_STATES)}")
+    for key in ("problem", "source", "transport", "answered"):
+        if key in launch:
+            _str(launch[key], f"{where}.{key}", out)
+    for key in ("args", "env"):
+        if key in launch:
+            _str_list(launch[key], f"{where}.{key}", out)
+    attempts = launch.get("attempts")
+    if not isinstance(attempts, list):
+        out.append(f"{where}.attempts: expected a list")
+        return
+    for i, attempt in enumerate(attempts):
+        at = f"{where}.attempts[{i}]"
+        if not isinstance(attempt, dict):
+            out.append(f"{at}: expected an object")
+            continue
+        _keys(attempt, ("phase", "args", "result"), (), at, out)
+        _str(attempt.get("phase"), f"{at}.phase", out)
+        _str_list(attempt.get("args"), f"{at}.args", out)
+        if attempt.get("result") not in LAUNCH_RESULTS:
+            out.append(f"{at}.result: expected one of {list(LAUNCH_RESULTS)}")
 
 
 def _release_diff_errors(block: Any, job: Any, out: list[str]) -> None:

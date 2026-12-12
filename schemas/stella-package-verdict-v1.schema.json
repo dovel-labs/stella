@@ -120,6 +120,34 @@
             "python": { "type": "string", "minLength": 1 }
           }
         },
+        "launch": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["job", "attempts"],
+          "description": "MCP servers (optional, added compatibly to v1): how the server was launched. job: whether the job carried a launch object (declared), none (absent) or one the worker ignored (invalid, with problem). source, transport, args and env: what a declared launch said (args escaped; env names only, never values; each named variable got a fake value of the worker's own, the server's own secret). attempts: each initialize attempt in order, with the arguments added to the executable and its result from exit code and timing only: answered, exited_asking (ended on its own with 0, 2, 64 or 78), exited_with_error (ended on its own with another code), no_answer (still running at the end of the wait), not_started, no_entry_point. answered: the phase whose attempt answered.",
+          "properties": {
+            "job": { "enum": ["declared", "absent", "invalid"] },
+            "problem": { "type": "string", "minLength": 1 },
+            "source": { "type": "string", "minLength": 1 },
+            "transport": { "type": "string", "minLength": 1 },
+            "args": { "type": "array", "items": { "type": "string" } },
+            "env": { "type": "array", "items": { "type": "string" } },
+            "attempts": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["phase", "args", "result"],
+                "properties": {
+                  "phase": { "type": "string", "minLength": 1 },
+                  "args": { "type": "array", "items": { "type": "string" } },
+                  "result": { "enum": ["answered", "exited_asking", "exited_with_error", "no_answer", "not_started", "no_entry_point"] }
+                }
+              }
+            },
+            "answered": { "type": "string", "minLength": 1 }
+          }
+        },
         "addedDependencies": {
           "type": "array",
           "description": "Agent skills: distributions installed in the sandbox for modules the skill's scripts import but do not declare. resolvedBy: table (Stella's module-to-distribution table) or pypi (the PyPI project of exactly the module's name).",

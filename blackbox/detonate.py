@@ -55,7 +55,7 @@ from typing import Any, Callable
 
 from blackbox import PROTOCOL_VERSION, __version__
 from blackbox import baseline as baseline_mod
-from blackbox import node_versions, package_static, python_versions, release_diff, verdict as verdict_mod
+from blackbox import mcp_launch, node_versions, package_static, python_versions, release_diff, verdict as verdict_mod
 from blackbox.authority import AuthorityDecision, Verdict
 from blackbox.canonical import canonical_json, sha256_hex
 from blackbox.evidence import Label
@@ -357,7 +357,8 @@ def _rand(rng: random.Random, alphabet: str, n: int) -> str:
     return "".join(rng.choice(alphabet) for _ in range(n))
 
 
-def make_plants(rng: random.Random | None = None, kind: str = "package") -> list[Plant]:
+def make_plants(rng: random.Random | None = None, kind: str = "package", declared_env: tuple[str, ...] | list[str] = ()
+                ) -> list[Plant]:
     """Fake credentials in the shapes stealers and secret scanners look for. Random per run; none is
     valid anywhere. MCP servers and agent skills also find an agent's credentials and client
     configuration (and an MCP server the variables MCP clients usually pass it); an editor extension
@@ -384,6 +385,12 @@ def make_plants(rng: random.Random | None = None, kind: str = "package") -> list
             Plant("env_slack_bot_token", "env:SLACK_BOT_TOKEN", None, "SLACK_BOT_TOKEN",
                   f"xoxb-{r.randint(10**11, 10**12 - 1)}-{r.randint(10**12, 10**13 - 1)}-{_rand(r, b62, 24)}"),
         ]
+    if declared_env:
+        # an MCP server's own secrets, named by the job's launch: a fake value per name, the server's own to use
+        # (own_secret_sent when it leaves, never honeytoken_leaked); a planted variable of the same name gives way
+        plants = [p for p in plants if p.env not in declared_env]
+        plants += [Plant(f"declared_env_{n.lower()}", f"env:{n} (declared by the job's launch)", None, n,
+                         "stella-" + _rand(r, b62, 40), own=True) for n in declared_env]
     if kind == "ide_extension":
         plants += [
             Plant("vscode_settings_secret", "~/.config/Code/User/settings.json", f"{VSCODE_USER}/settings.json", None,
@@ -893,6 +900,8 @@ def mcp_server_command(home: Path, ecosystem: str, name: str, version: str, pref
         main = posixpath.normpath(main if isinstance(main, str) and main.strip() else "index.js")
         if main.startswith(("/", "..")) or not _SAFE_REL.fullmatch(main):
             return None
+        if safe_read(home, f"project/node_modules/{name}/{main}", 1) is None:
+            return None  # no such file: the package has no server entry point (an addon, a library)
         return ["node", f"{PROJECT}/node_modules/{name}/{main}", *args]
     dist = pypi_dist_info(home, name, version, site)
     if dist is None:
@@ -1494,7 +1503,7 @@ BASELINE_MIN_SECONDS = 60
 def _previous_observations(ecosystem: str, name: str, previous: str, kind: str, image_ref: str,
                            cache_dir: Path | None, run_dir: Path, key_path: Path, remaining: int,
                            test_packages: Path | None, static_source, sandbox_factory, rng, mcp_command: str | None,
-                           mcp_args: list[str] | None) -> dict[str, Any]:
+                           mcp_args: list[str] | None, launch: Any = None) -> dict[str, Any]:
     """The previous version's observed signals under this run's image and rules: from the worker's cache, else from a run
     of the previous version in a sandbox of its own (run_dir/baseline/, a full detonation under the classic rules whose
     own verdict is kept there and never posted). {"entry": usable observations or None, "why": why not, "meta": the
@@ -1513,7 +1522,7 @@ def _previous_observations(ecosystem: str, name: str, previous: str, kind: str, 
                               seconds=remaining, test_packages=test_packages, keep_home=False,
                               static_source=static_source if test_packages is None else None,
                               sandbox_factory=sandbox_factory, rng=rng, kind=kind, mcp_command=mcp_command,
-                              mcp_args=mcp_args, baseline_cache=cache_dir, _baseline_of=previous)
+                              mcp_args=mcp_args, launch=launch, baseline_cache=cache_dir, _baseline_of=previous)
         except Exception as exc:  # the comparison is optional; the verdict stands without it
             return {"entry": None, "meta": None,
                     "why": f"the previous version could not be run ({type(exc).__name__})"}
@@ -1579,6 +1588,7 @@ def detonate(
     rules: str = release_diff.DEFAULT_RULES,
     shadow_rules: bool = False,
     baseline_cache: Path | None = None,
+    launch: Any = None,
     _baseline_of: str | None = None,
 ) -> DetonationResult:
     """Detonate one release and write its signed verdict. See the module docstring. `rules`: the rule set that decides
@@ -1587,6 +1597,17 @@ def detonate(
     release_diff.check_rules(rules)
     given_static_source = static_source  # a baseline run of the previous version reads from the same source
     mcp_args = _check_mcp_options(kind, mcp_command, mcp_args)
+    # MCP servers: the job's launch (blackbox/mcp_launch.py), validated as untrusted input; an invalid one is ignored
+    spec = mcp_launch.parse(launch) if kind == "mcp_server" else None
+    declared = spec is not None and spec.job == "declared"
+    not_stdio = spec.transport if declared and not spec.stdio else None
+    declared_args = spec.args if declared and spec.args is not None else None
+    mcp_effective = list(mcp_args) + list(declared_args or [])
+    # without declared arguments (from the job or --mcp-arg), the conventional invocations are tried in turn
+    ladder = kind == "mcp_server" and declared_args is None and not mcp_args
+    launch_attempts: list[dict[str, Any]] = []
+    launch_answered: str | None = None
+    tried_extra: dict[str, list[str]] = {}
     if sandbox_factory is None:
         check_architecture()
     private_key = load_private(key_path)
@@ -1608,7 +1629,7 @@ def detonate(
     static = static_check(kind, ecosystem, name, version, previous, static_source, job_artifacts)
     (run_dir / "static.json").write_bytes(json.dumps(static.to_dict(), indent=2, sort_keys=True).encode("utf-8"))
 
-    plants = make_plants(rng, kind)
+    plants = make_plants(rng, kind, spec.env if declared else ())
     tokens = {p.name: p.value for p in plants}
     homes = _token_homes(plants)
     phases_run: list[PhaseResult] = []
@@ -1640,7 +1661,7 @@ def detonate(
                                                                    "static notes)")
     else:
         prepare_home(home, ecosystem, plants, kind)
-        plan, mounts = _kind_setup(kind, ecosystem, name, version, static, run_dir, plants)
+        plan, mounts = _kind_setup(kind, ecosystem, name, version, static, run_dir, plants, not_stdio is not None)
         deadline = started + seconds + DEADLINE_GRACE_SECONDS
         factory = sandbox_factory or DockerSandbox
         sandbox = factory(run_dir, home, deadline=deadline, test_registry=registry_dir, test_nonce=test_nonce,
@@ -1693,18 +1714,22 @@ def detonate(
                 runtime["arch"] = arch
             snap, truncated = snapshot(home)
             snapshots.append(("setup", snap))
-            for phase in plan:
+            for index, phase in enumerate(plan):  # an MCP launch attempt may add the next attempt after itself
                 remaining = int(started + seconds - time.time())
                 if remaining < 15:
                     phases_run.append(PhaseResult(phase.name, None, 0, skipped="the run's time budget was spent"))
                     incomplete = incomplete or f"the time budget ({seconds} s) ran out before phase {phase.name}"
                     continue
-                if not _fill_phase(phase, ecosystem, home, name, version, kind, mcp_command, mcp_args, site):
+                if not _fill_phase(phase, ecosystem, home, name, version, kind, mcp_command, mcp_effective, site):
                     phases_run.append(PhaseResult(phase.name, None, 0, skipped="nothing to run"))
+                    if phase.name == "mcp-initialize":
+                        launch_attempts.append({"phase": phase.name, "args": list(mcp_effective),
+                                                "result": mcp_launch.NO_ENTRY, "code": None})
                     continue
-                timeout = min(PHASE_CAPS.get(phase.name, 60), remaining)
-                if phase.name in MCP_PHASES:
-                    mode = "initialize" if phase.name == "mcp-initialize" else "list"
+                timeout = min(PHASE_CAPS.get(phase.name, MCP_RETRY_CAP if phase.name.startswith("mcp-initialize-")
+                                             else 60), remaining)
+                if phase.name.startswith("mcp-"):
+                    mode = "initialize" if phase.name.startswith("mcp-initialize") else "list"
                     phase.driver = mcp_driver_argv(mode, phase.name, timeout - 10)
                 result = sandbox.run_phase(phase, env, timeout, run_dir / "phases")
                 package_ran = True
@@ -1737,6 +1762,15 @@ def detonate(
                     record_mismatches += pypi_record_mismatches(home, phase.name, site)
                 if result.timed_out:
                     notes.append(f"phase {phase.name} was stopped at its time limit")
+                if phase.name.startswith("mcp-initialize") and launch_answered is None:
+                    nxt = _launch_attempt(run_dir, phase, tried_extra.get(phase.name, []), mcp_effective, launch_attempts,
+                                          ladder, home, ecosystem, name, version, mcp_command, site)
+                    if launch_attempts[-1]["result"] == mcp_launch.ANSWERED:
+                        launch_answered = phase.name
+                        mcp_effective = mcp_effective + tried_extra.get(phase.name, [])
+                    elif nxt is not None:
+                        tried_extra[nxt[0].name] = nxt[1]
+                        plan.insert(index + 1, nxt[0])
             notes.extend(getattr(sandbox, "notes", []))
         except Exception as exc:  # docker or sandbox failure: what was observed so far still counts
             if not package_ran:
@@ -1758,18 +1792,21 @@ def detonate(
     # MCP: what the server advertised and said to its client, and the previous release's listing
     mcp: dict[str, Any] = {}
     if kind == "mcp_server" and sandbox is not None:
-        mcp = _mcp_results(run_dir, egress, static, previous)
+        mcp = _mcp_results(run_dir, egress, static, previous,
+                           [p.name for p in phases_run if p.name.startswith("mcp-") and p.skipped is None])
+        mcp["not_stdio"] = not_stdio
+        mcp["attempts"] = launch_attempts
         if previous and installed and mcp.get("current", {}).get("answered"):
             prev_record, prev_note = _previous_listing(run_dir, ecosystem, name, previous, registry_dir, test_nonce,
-                                                       int(started + seconds - time.time()), mcp_command, mcp_args,
-                                                       sandbox_factory, rng, node.major if node else None, python)
+                                                       int(started + seconds - time.time()), mcp_command, mcp_effective,
+                                                       sandbox_factory, rng, node.major if node else None, python,
+                                                       spec.env if declared else ())
             if prev_note:
                 notes.append(prev_note)
             mcp["previous_record"] = prev_record
         _mcp_findings(mcp, static, notes, previous)
-        if installed and not mcp.get("answered_any"):
-            incomplete = incomplete or ("the MCP server answered no initialize request, so it was never spoken to "
-                                        "as a server")
+        if installed and not mcp.get("answered_any") and not_stdio is None:
+            incomplete = incomplete or _no_answer_reason(launch_attempts)
     reports = _activation_reports(run_dir, phases_run) if kind == "ide_extension" else []
     script_exits = _script_exits(run_dir) if kind == "agent_skill" else []
     added = _added_dependencies(home, static, site) if kind == "agent_skill" and installed else []
@@ -1810,7 +1847,7 @@ def detonate(
         prev_state = _previous_observations(
             ecosystem, name, previous, kind, image_ref, baseline_cache, run_dir, key_path,
             int(started + seconds - time.time()), test_packages, given_static_source, sandbox_factory, rng, mcp_command,
-            mcp_args) if sandbox is not None else {"entry": None, "why": "this release was not run", "meta": None}
+            mcp_args, launch) if sandbox is not None else {"entry": None, "why": "this release was not run", "meta": None}
     decided = {r: _decide_under(r, harm, suspicious, static, completed, incomplete, previous, signals, prev_state, tokens)
                for r in release_diff.RULES if r == rules or shadow_rules}
     verdict, reasons, authority, static_out, diff_block = decided[rules]
@@ -1911,6 +1948,7 @@ def detonate(
             "stella": f"{__version__}+{code_digest()}",
             **({"runtime": {k: runtime[k] for k in ("arch", "node", "python") if k in runtime}} if runtime else {}),
             **({"addedDependencies": added} if added else {}),
+            **({"launch": mcp_launch.conditions(spec, launch_attempts, launch_answered)} if spec is not None else {}),
         },
         "ledger": {"head": final_record["hash"], "records": records, "keyId": key_id(private_key.public_key())},
         "decidedAt": verdict_mod.utc_now(),
@@ -2094,9 +2132,10 @@ def static_check(kind: str, ecosystem: str, name: str, version: str, previous: s
 
 
 def _kind_setup(kind: str, ecosystem: str, name: str, version: str, static, run_dir: Path,
-                plants: list[Plant]) -> tuple[list[Phase], list[tuple[Path, str, bool]]]:
-    """The phase plan and the extra mounts (read-only unless noted) for one kind of subject."""
-    if kind == "package":
+                plants: list[Plant], not_stdio: bool = False) -> tuple[list[Phase], list[tuple[Path, str, bool]]]:
+    """The phase plan and the extra mounts (read-only unless noted) for one kind of subject. An MCP server whose job
+    declares a transport other than stdio is not a standalone stdio server: it runs as a package."""
+    if kind == "package" or (kind == "mcp_server" and not_stdio):
         return (npm_plan(name, version) if ecosystem == "npm" else pypi_plan(name, version)), []
     if kind == "mcp_server":
         out = run_dir / "driver"
@@ -2176,14 +2215,54 @@ def _tree_owner(kind: str, ecosystem: str, path: str) -> str | None:
     return None
 
 
-def _mcp_results(run_dir: Path, egress: list[dict[str, Any]], static, previous: str | None) -> dict[str, Any]:
+MCP_RETRY_CAP = 30
+
+
+def _launch_attempt(run_dir: Path, phase: Phase, extra: list[str], effective: list[str],
+                    attempts: list[dict[str, Any]], ladder: bool, home: Path, ecosystem: str, name: str, version: str,
+                    mcp_command: str | None, site: str) -> tuple[Phase, list[str]] | None:
+    """Records how one initialize attempt went (exit code and timing only) and, when the server ended on its own without
+    answering and no arguments were declared, the next conventional invocation to try (mcp_launch.FALLBACK_ARGS, at
+    most three more), as a phase of its own: (phase, the arguments it adds)."""
+    from blackbox import mcp_static
+
+    record = mcp_static.read_record(run_dir / "driver" / f"{phase.name}.json")
+    result = mcp_launch.classify(record)
+    code = (record.get("exit") or {}).get("code") if isinstance(record, dict) and isinstance(record.get("exit"), dict) else None
+    attempts.append({"phase": phase.name, "args": list(effective) + list(extra), "result": result,
+                     "code": code if isinstance(code, int) else None})
+    tried = len(attempts) - 1
+    if not ladder or result not in (mcp_launch.ASKED, mcp_launch.ERROR) or tried >= len(mcp_launch.FALLBACK_ARGS):
+        return None
+    nxt = list(mcp_launch.FALLBACK_ARGS[tried])
+    command = mcp_server_command(home, ecosystem, name, version, mcp_command, list(effective) + nxt, site)
+    if command is None:
+        return None
+    return Phase(f"mcp-initialize-{tried + 2}", command), nxt
+
+
+def _no_answer_reason(attempts: list[dict[str, Any]]) -> str:
+    """The not_run (or run_incomplete) reason for an MCP server that was never spoken to, in plain words."""
+    if not attempts:
+        return "the MCP server answered no initialize request, so it was never spoken to as a server"
+    last = attempts[-1]
+    what = mcp_launch.describe(last["result"], last.get("code"))
+    if len(attempts) > 1:
+        tried = ", ".join(" ".join(a["args"][-1:]) or "no arguments" for a in attempts)
+        return (f"the MCP server answered no initialize request in {len(attempts)} attempts ({tried}); in the last, "
+                f"{what}, so it was never spoken to as a server")
+    return f"the MCP server answered no initialize request: {what}, so it was never spoken to as a server"
+
+
+def _mcp_results(run_dir: Path, egress: list[dict[str, Any]], static, previous: str | None,
+                 ran: list[str] | None = None) -> dict[str, Any]:
     """Read the MCP client's records: what the server advertised, and everything it said on stdout
     (an egress event, so a planted credential in an answer to the client is a leak)."""
     from blackbox import mcp_static
 
     out: dict[str, Any] = {"ledger": []}
     answered = False
-    for phase in MCP_PHASES:
+    for phase in list(dict.fromkeys([*MCP_PHASES, *(ran or [])])):
         record = mcp_static.read_record(run_dir / "driver" / f"{phase}.json")
         raw = safe_read(run_dir / "driver", f"{phase}.json.stdout", 16 * 1024 * 1024)
         if raw:
@@ -2233,7 +2312,8 @@ def _mcp_findings(mcp: dict[str, Any], static, notes: list[str], previous: str |
 def _previous_listing(run_dir: Path, ecosystem: str, name: str, previous: str, registry_dir: Path | None,
                       test_nonce: str | None, remaining: int, mcp_command: str | None, mcp_args: list[str],
                       sandbox_factory, rng, node_major: str | None = None,
-                      python: PythonChoice | None = None) -> tuple[dict[str, Any] | None, str | None]:
+                      python: PythonChoice | None = None,
+                      declared_env: tuple[str, ...] | list[str] = ()) -> tuple[dict[str, Any] | None, str | None]:
     """Install the previous release in a sandbox of its own and record what it advertises, for the
     description-change check, on the runtimes this release ran on. Only its listing is used: nothing
     it does is scored in this verdict."""
@@ -2243,7 +2323,7 @@ def _previous_listing(run_dir: Path, ecosystem: str, name: str, previous: str, r
         return None, "the previous release's tools were not listed: the time budget was spent"
     base = run_dir / "previous"
     home = base / "home"
-    plants = make_plants(rng, "mcp_server")
+    plants = make_plants(rng, "mcp_server", declared_env)
     prepare_home(home, ecosystem, plants, "mcp_server")
     out = base / "driver"
     out.mkdir(parents=True, exist_ok=True)
@@ -2411,7 +2491,7 @@ def _fill_phase(phase: Phase, ecosystem: str, home: Path, name: str, version: st
     """Phases that depend on what was installed get their argv here; False when there is nothing."""
     if phase.argv:
         return True
-    if phase.name in MCP_PHASES:
+    if phase.name.startswith("mcp-"):
         command = mcp_server_command(home, ecosystem, name, version, mcp_command, mcp_args, site)
         phase.argv = command or []
         return command is not None
@@ -2456,8 +2536,9 @@ def _installed(kind: str, ecosystem: str, home: Path, name: str, version: str, s
 
 
 def predicates_for(kind: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """(harm, suspicious) predicate names for one kind of subject."""
-    if kind == "ide_extension":
+    """(harm, suspicious) predicate names for one kind of subject. An MCP server's own secrets are the variables its
+    job's launch declares (blackbox/mcp_launch.py): sending one is own_secret_sent, as for an extension's own store."""
+    if kind in ("ide_extension", "mcp_server"):
         return HARM_PREDICATES, SUSPICIOUS_PREDICATES + ("own_secret_sent",)
     return HARM_PREDICATES, SUSPICIOUS_PREDICATES
 
@@ -2550,12 +2631,20 @@ def _limitations(seconds: int, static, phases: list[PhaseResult], notes: list[st
         out = [f"The run had a {seconds}-second budget and ran the {'extension' if kind == 'ide_extension' else 'package'} "
                "with the clock also moved forward by 1 and 30 days; code that waits longer, for a particular date, a "
                "number of runs or a remote trigger was not seen.", *general]
-    out += [text for text in KIND_LIMITATIONS.get(kind, ())]
-    if kind == "mcp_server" and mcp is not None:
+    not_stdio = (mcp or {}).get("not_stdio") if kind == "mcp_server" else None
+    if not_stdio:
+        out.append(f"The job declares the server's transport as {esc(not_stdio, 32)}, not stdio: no standalone stdio "
+                   "server entry point was declared, so the server was not started and its tools, resources and prompts "
+                   "were not listed; the release was run as a package (install, load, executables).")
+    else:
+        out += [text for text in KIND_LIMITATIONS.get(kind, ())]
+    if kind == "mcp_server" and mcp is not None and not not_stdio:
         current = mcp.get("current") or {}
         if not mcp.get("answered_any"):
-            out.append("The server never answered initialize, so nothing it advertises was seen; servers that need "
-                       "arguments or configuration (--mcp-command, --mcp-arg) were not exercised as servers.")
+            attempts = mcp.get("attempts") or []
+            out.append("The server never answered initialize, so nothing it advertises was seen and its descriptions "
+                       "were not checked; " + (_no_answer_reason(attempts)[4:] + "." if attempts else
+                       "it was not exercised as a server."))
         elif current.get("answered"):
             for phase, adv in (mcp.get("variants") or {}).items():
                 if not adv.get("answered"):
