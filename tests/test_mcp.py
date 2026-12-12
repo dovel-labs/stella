@@ -233,7 +233,8 @@ def test_a_poisoned_mcp_server_is_suspicious_with_its_findings(tmp_path, key):
     checks = [f["check"] for f in doc["static"]]
     assert checks == ["model_instructions", "hidden_characters", "description_changed"]
     assert doc["reasons"] == [{"rule": "static_findings", "label": "inferred",
-                               "detail": "3 static finding(s): model_instructions, hidden_characters, description_changed"}]
+                               "detail": "The static checks reported model_instructions, hidden_characters, "
+                                         "description_changed (listed under static)."}]
     assert "env:OPENAI_API_KEY" in doc["conditions"]["honeytokens"] and "~/.cursor/mcp.json" in doc["conditions"]["honeytokens"]
     _check_signed(result, key)
     main, previous = sandboxes
@@ -263,7 +264,8 @@ def test_a_server_that_puts_a_secret_in_its_answers_leaks_it(tmp_path, key):
                          stdout=json.dumps({"result": {"note": token}}).encode() + b"\n")
     reasons = {r["rule"]: r["detail"] for r in result.document["reasons"]}
     assert result.document["verdict"] == "malicious"
-    assert reasons["honeytoken_leaked"] == "env_github_token in egress:the MCP client (server answers)"
+    assert reasons["honeytoken_leaked"] == ("The planted env_github_token appeared in data sent to the MCP client "
+                                            "(server answers).")
 
 
 def test_a_server_that_never_answers_is_not_run(tmp_path, key):

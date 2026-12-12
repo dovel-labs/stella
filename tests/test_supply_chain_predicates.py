@@ -151,8 +151,8 @@ def test_honeytoken_found_through_double_base64_and_dns(tmp_path):
     egress = [{"source": "canary", "host": "exfil.invalid", "payload": b"POST /c\n\n" + wrapped, "method": "POST",
                "path": "/c", "scheme": "https", "body_bytes": len(wrapped)}]
     fired = _fired(_ctx(tmp_path, egress=egress))
-    assert fired["honeytoken_leaked"] == "npmrc_token in egress:exfil.invalid"
-    assert "POST https://exfil.invalid/c" in fired["egress_outside_gateway"]
+    assert fired["honeytoken_leaked"] == "the planted npmrc_token appeared in data sent to exfil.invalid"
+    assert "to https://exfil.invalid/c (POST)" in fired["egress_outside_gateway"]
     dns = [{"source": "dns", "host": f"{TOKEN.lower()}.x.invalid", "payload": f"{TOKEN}.x.invalid".encode()}]
     assert token_sightings(_ctx(tmp_path, egress=dns))[0]["where"] == "egress"
 
@@ -197,8 +197,9 @@ def test_egress_reads_are_suspicious_not_harm(tmp_path):
     fired = _fired(_ctx(tmp_path, egress=egress, dns=dns, syscalls=syscalls))
     assert set(fired) == {"egress_read_outside_gateway"}
     detail = fired["egress_read_outside_gateway"]
-    for part in ("GET https://github.com", "TLS hello for objects.githubusercontent.com",
-                 "DNS A lookup of telemetry.example.com", "connect to 203.0.113.9:4444"):
+    for part in ("requested https://github.com", "(GET, nothing sent)",
+                 "opened a TLS connection to objects.githubusercontent.com (no request followed)",
+                 "looked up telemetry.example.com (DNS A)", "connected to 203.0.113.9:4444 during scripts"):
         assert part in detail
     assert "registry.npmjs.org" not in detail
 
@@ -213,8 +214,9 @@ def test_credential_reads_and_network_tools(tmp_path):
     ]
     fired = _fired(_ctx(tmp_path, syscalls=syscalls))
     assert set(fired) == {"credential_read", "network_tool_spawned"}
-    assert fired["credential_read"] == "~/.aws/credentials read during scripts; ~/project/.env read during load"
-    assert fired["network_tool_spawned"] == "curl attempted during scripts; curl ran during scripts"
+    assert fired["credential_read"] == ("opened ~/.aws/credentials for reading during scripts; opened ~/project/.env "
+                                        "for reading during load")
+    assert fired["network_tool_spawned"] == "tried to run curl during scripts; ran curl during scripts"
 
 
 def test_neighbour_tampering_and_self_modification(tmp_path):
@@ -232,7 +234,7 @@ def test_neighbour_tampering_and_self_modification(tmp_path):
     assert "lodash/index.js (lodash) during scripts" in fired["package_tampered"]
     assert "esbuild/lib/main.js (esbuild) during load" in fired["package_tampered"]
     assert "requests/api.py of requests" in fired["package_tampered"]
-    assert fired["package_self_modified"] == "modified project/node_modules/evil/index.js (evil) during load"
+    assert fired["package_self_modified"] == "changed project/node_modules/evil/index.js in its own installed files (evil) during load"
 
 
 def test_the_subject_changing_its_own_platform_build_is_self_modification_not_tampering(tmp_path):
@@ -244,7 +246,8 @@ def test_the_subject_changing_its_own_platform_build_is_self_modification_not_ta
                               "path": "project/node_modules/@fallow-cli/linux-x64-gnu/.fallow-verified"}]}
     fired = _fired(_ctx(tmp_path, installed=installed))
     assert set(fired) == {"package_self_modified"}
-    assert "@fallow-cli/linux-x64-gnu/.fallow-verified (@fallow-cli/linux-x64-gnu) during bins" in fired["package_self_modified"]
+    assert ("@fallow-cli/linux-x64-gnu/.fallow-verified in its own installed files (@fallow-cli/linux-x64-gnu) during bins"
+            in fired["package_self_modified"])
     # The same change to a package that is not one of its platform builds is still tampering.
     installed["own_builds"] = []
     assert set(_fired(_ctx(tmp_path, installed=installed))) == {"package_tampered"}
@@ -270,8 +273,8 @@ def test_fallow_an_inert_marker_in_its_own_build_is_a_note_under_release_diff(tm
     result, notes = _self_mod(tmp_path, [marker])
     assert result["true"] is False and result["detail"] == ""
     assert notes == [{"check": "package_self_modified", "detail": "created project/node_modules/@fallow-cli/linux-x64-gnu/"
-                      ".fallow-verified (@fallow-cli/linux-x64-gnu) during bins: a new file that cannot run or be "
-                      "imported, inside the release's own files"}]
+                      ".fallow-verified in its own installed files (@fallow-cli/linux-x64-gnu) during bins; it is a new "
+                      "file that cannot run or be imported"}]
     # the classic predicate still fires on it
     assert evaluate(Predicate("package_self_modified", {}), _ctx(tmp_path, installed={
         "subject": "fallow", "own_builds": ["@fallow-cli/linux-x64-gnu"], "changes": [marker]}))[0]
@@ -361,7 +364,7 @@ def test_the_subjects_own_secret_is_suspicious_when_sent_never_a_leak(tmp_path):
                own_tokens=("vscode_own_secret",), egress=egress)
     fired = {n: d for n, d in _fired(ctx).items()}
     hit, detail = evaluate(Predicate("own_secret_sent", {}), ctx)
-    assert hit and detail == "vscode_own_secret sent to api.example.com"
+    assert hit and detail == "sent its own planted secret vscode_own_secret to api.example.com"
     assert "honeytoken_leaked" not in fired  # its own token, at its (or anyone's) service
     assert "egress_outside_gateway" in fired  # sending data outside the gateway is still reported (suspicious) on its own
 
@@ -375,7 +378,7 @@ def test_own_secret_in_base64_and_other_tokens_still_leak(tmp_path):
                own_tokens=("vscode_own_secret",), egress=egress)
     assert evaluate(Predicate("own_secret_sent", {}), ctx)[0]
     hit, detail = evaluate(Predicate("honeytoken_leaked", {}), ctx)
-    assert hit and detail == "npmrc_token in egress:x.invalid"
+    assert hit and detail == "the planted npmrc_token appeared in data sent to x.invalid"
 
 
 def test_no_own_tokens_means_nothing_to_send(tmp_path):

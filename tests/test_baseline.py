@@ -80,17 +80,17 @@ def test_dotenv_read_of_the_project_env_is_standing(tmp_path, case):
     now = ctx(tmp_path, syscalls=reads(*DOTENV[case]))
     fired, standing = compare(now, ctx(tmp_path, syscalls=reads(*DOTENV[case])))
     assert fired == {} and {s["rule"] for s in standing} == {"credential_read"}
-    assert standing[0]["detail"] == f"~/project/.env read during {DOTENV[case][0]}"
+    assert standing[0]["detail"] == f"opened ~/project/.env for reading during {DOTENV[case][0]}"
     assert all(s["previousVersion"] == "prev" for s in standing)
 
 
 def test_reading_another_credential_file_is_new(tmp_path):
     now = ctx(tmp_path, syscalls=reads("load") + reads("load", path="/home/agent/.aws/credentials"))
     fired, standing = compare(now, ctx(tmp_path, syscalls=reads("load")))
-    assert fired == {"credential_read": "~/.aws/credentials read during load"}
+    assert fired == {"credential_read": "opened ~/.aws/credentials for reading during load"}
     # moving the read from run time into the install is new as well
     fired, _ = compare(ctx(tmp_path, syscalls=reads("install")), ctx(tmp_path, syscalls=reads("load")))
-    assert fired == {"credential_read": "~/project/.env read during install"}
+    assert fired == {"credential_read": "opened ~/project/.env for reading during install"}
 
 
 # -- egress_read_outside_gateway: prebuilt binaries and headers at install, a TLS hello ---------------
@@ -206,7 +206,7 @@ def test_network_tools_and_self_modification_and_own_secrets(tmp_path):
     assert compare(ctx(tmp_path, syscalls=curl), ctx(tmp_path, syscalls=curl))[0] == {}
     wget = [{"phase": "scripts", "kind": "exec", "ok": True, "argv": ["/usr/bin/wget", "https://x"]}]
     assert compare(ctx(tmp_path, syscalls=curl + wget), ctx(tmp_path, syscalls=curl))[0] == {
-        "network_tool_spawned": "wget ran during scripts"}
+        "network_tool_spawned": "ran wget during scripts"}
     own = [("vscode_own_secret", "sk-" + "O" * 48)]
     sent = [("POST", "https://api.example-ext.com/v1/sync", b"Authorization: Bearer sk-" + b"O" * 48)]
     fired, standing = compare(ctx(tmp_path, requests=sent, own=own), ctx(tmp_path, requests=sent, own=own),

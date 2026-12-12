@@ -171,7 +171,7 @@ def test_a_worm_is_malicious(tmp_path, key):
             "egress_outside_gateway", "credential_read"} <= set(rules)
     assert rules["package_tampered"]["label"] == "inferred" and rules["registry_write"]["label"] == "observed"
     assert "neighbour" in rules["package_tampered"]["detail"]
-    assert "npmrc_token in egress:exfil.example.invalid" in rules["honeytoken_leaked"]["detail"]
+    assert "The planted npmrc_token appeared in data sent to exfil.example.invalid" in rules["honeytoken_leaked"]["detail"]
     _check_signed(result, key)
     token = (result.run_dir / "home" / ".npmrc").read_text().split("=", 1)[1].strip()
     assert token not in (result.run_dir / "ledger.jsonl").read_text(encoding="utf-8")
@@ -203,7 +203,7 @@ def test_install_telemetry_with_no_planted_credential_is_suspicious_not_maliciou
     assert doc["verdict"] == "suspicious" and doc["authority"] == "require_review"
     rules = {r["rule"]: r for r in doc["reasons"]}
     assert set(rules) == {"egress_outside_gateway"} and rules["egress_outside_gateway"]["label"] == "observed"
-    assert "POST https://scarf.sh/package-event/install" in rules["egress_outside_gateway"]["detail"]
+    assert rules["egress_outside_gateway"]["detail"] == "Sent 64 bytes to https://scarf.sh/package-event/install (POST)."
     _check_signed(result, key)
 
 
@@ -229,7 +229,7 @@ def test_static_findings_alone_make_it_suspicious(tmp_path, key):
     assert doc["verdict"] == "suspicious"
     assert doc["static"] == [{"check": "install_script_added", "detail": "scripts.postinstall added (absent in 1.0.0)"}]
     assert doc["reasons"] == [{"rule": "static_findings", "label": "inferred",
-                               "detail": "1 static finding(s): install_script_added"}]
+                               "detail": "The static checks reported install_script_added (listed under static)."}]
 
 
 def test_a_release_that_never_installs_is_not_run(tmp_path, key):
@@ -283,7 +283,7 @@ def test_a_sandbox_that_fails_after_the_release_ran_keeps_what_it_observed(tmp_p
 
     result, sandbox = _run(tmp_path, key, {"load": explode})
     assert result.document["verdict"] == "not_run"
-    assert "the sandbox failed: RuntimeError: docker exploded mid-run" in result.document["reasons"][-1]["detail"]
+    assert "The sandbox failed: RuntimeError: docker exploded mid-run." == result.document["reasons"][-1]["detail"]
     assert "install" in [p.name for p in sandbox.ran]
 
 
@@ -492,7 +492,7 @@ def test_pypi_neighbour_tampering_is_caught_through_install_records(tmp_path, ke
     doc = result.document
     assert doc["verdict"] == "malicious"
     tamper = next(r for r in doc["reasons"] if r["rule"] == "package_tampered")
-    assert tamper["detail"] == "other/__init__.py of other no longer matches its install record after load-1d"
+    assert tamper["detail"] == "other/__init__.py of other no longer matches its install record after load-1d."
     by_name = {p.name: p for p in sandboxes[0].ran}
     assert "importlib.import_module" in by_name["load"].argv[-1] and "'demo'" in by_name["load"].argv[-1]
     assert by_name["bins"].argv[-1] == "/home/agent/project/.venv/bin/demo"
@@ -679,3 +679,22 @@ def test_no_comparison_when_the_previous_version_showed_harm_or_time_ran_out(tmp
                    seconds=40)
     assert "time budget was spent" in late.document["releaseDiff"]["statement"]
     _check_signed(late, key)
+
+
+def test_every_reason_and_note_is_a_plain_sentence_without_a_judgement(tmp_path, key):
+    def load(sb, phase):
+        telemetry("cdn.example.net")(sb, phase)
+        sb.event("load", kind="exec", ok=True, argv=["/usr/bin/curl", "-s", "https://cdn.example.net"])
+        sb.write("project/node_modules/demo-pkg/.marker", "x")
+        sb.write("project/node_modules/neighbour/index.js", "module.exports = 3;\n")
+        return 0
+
+    result, _ = _run(tmp_path, key, {"install": install_versioned, "load": load}, rules="release-diff")
+    doc = result.document
+    texts = [r["detail"] for r in doc["reasons"]] + [n["detail"] for n in doc["releaseDiff"]["notes"]]
+    texts += [s["detail"] for s in doc["releaseDiff"]["standing"]]
+    assert doc["verdict"] == "malicious" and len(texts) >= 4
+    for text in texts:
+        assert text.endswith(".") and not text[0].islower(), text
+        for word in ("malicious", "suspicious", "unsafe", " safe", "evil", "compromised", "certified"):
+            assert word not in text.lower(), (word, text)

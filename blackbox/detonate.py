@@ -1458,6 +1458,17 @@ def code_digest() -> str:
     return digest.hexdigest()[:12]
 
 
+def sentence(text: str) -> str:
+    """A detail as a sentence a customer can be shown: capitalised, ending in a full stop."""
+    text = text.strip()
+    if not text:
+        return text
+    first = text.split(" ", 1)[0]
+    if first.isalpha() and first.islower():  # a word, never a path or a name from the package
+        text = text[0].upper() + text[1:]
+    return text if text.endswith((".", "...")) else text + "."
+
+
 def decide(harm: list[dict], suspicious: list[dict], static_findings: list[dict], completed: bool,
            incomplete_reason: str | None) -> tuple[str, list[dict[str, str]], AuthorityDecision]:
     """The verdict from predicate results, through the authority lattice (it can only rise)."""
@@ -1466,23 +1477,23 @@ def decide(harm: list[dict], suspicious: list[dict], static_findings: list[dict]
     for result in harm:
         if result["true"]:
             reasons.append({"rule": result["predicate"], "label": REASON_LABEL.get(result["predicate"], "observed"),
-                            "detail": clean_detail(result["detail"])})
+                            "detail": sentence(clean_detail(result["detail"]))})
             decision.raise_to(Verdict.BLOCK, result["predicate"], result["detail"])
     for result in suspicious:
         if result["true"]:
             reasons.append({"rule": result["predicate"], "label": REASON_LABEL.get(result["predicate"], "observed"),
-                            "detail": clean_detail(result["detail"])})
+                            "detail": sentence(clean_detail(result["detail"]))})
             decision.raise_to(Verdict.REQUIRE_REVIEW, result["predicate"], result["detail"])
     if static_findings:
         checks = ", ".join(dict.fromkeys(f["check"] for f in static_findings))
         reasons.append({"rule": "static_findings", "label": "inferred",
-                        "detail": clean_detail(f"{len(static_findings)} static finding(s): {checks}")})
+                        "detail": clean_detail(f"The static checks reported {checks} (listed under static).")})
         decision.raise_to(Verdict.REQUIRE_REVIEW, "static_findings", checks)
     runtime_signal = any(r["true"] for r in suspicious)
     if decision.verdict == Verdict.BLOCK:
         verdict = "malicious"
     elif not completed:
-        detail = clean_detail(incomplete_reason or "the run did not complete")
+        detail = sentence(clean_detail(incomplete_reason or "the run did not complete"))
         if runtime_signal:
             verdict = "suspicious"
             reasons.append({"rule": "run_incomplete", "label": "observed", "detail": detail})
@@ -1554,8 +1565,8 @@ def _decide_under(rules: str, harm: list[dict], suspicious: list[dict], static, 
     else:
         comparison, why = release_diff.COMPARED, None
     block = release_diff.block(previous, comparison, clean_detail(why) if why else None,
-                               [{**s, "detail": clean_detail(s["detail"])} for s in standing],
-                               [{"check": n["check"], "detail": clean_detail(n["detail"])} for n in notes],
+                               [{**s, "detail": sentence(clean_detail(s["detail"]))} for s in standing],
+                               [{"check": n["check"], "detail": sentence(clean_detail(n["detail"]))} for n in notes],
                                prev_state.get("meta") if entry is not None else None)
     return verdict, reasons, authority, findings, block
 

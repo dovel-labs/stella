@@ -75,7 +75,7 @@ def demote_inert_self_modification(suspicious: list[dict[str, Any]], ctx) -> tup
     items = self_modification_items(ctx)
     kept = [i["line"] for i in items if not i["inert"]]
     notes = [{"check": "package_self_modified",
-              "detail": f"{i['line']}: a new file that cannot run or be imported, inside the release's own files"}
+              "detail": f"{i['line']}; it is a new file that cannot run or be imported"}
              for i in items if i["inert"]]
     out = []
     for result in suspicious:
@@ -95,7 +95,7 @@ def apply(suspicious: list[dict[str, Any]], signals: list[dict[str, Any]], previ
     from blackbox.predicates import _join
 
     notes = [{"check": "package_self_modified",
-              "detail": f"{s['line']}: a new file that cannot run or be imported, inside the release's own files"}
+              "detail": f"{s['line']}; it is a new file that cannot run or be imported"}
              for s in signals if s["inert"]]
     live = [s for s in signals if not s["inert"]]
     new, standing = baseline.split(live, prev_entry["signals"]) if prev_entry is not None else (live, [])

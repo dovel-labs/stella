@@ -70,6 +70,26 @@ Python versions) are counted in the limitations.
 Every regular expression over package text is linear in its input (single character-class runs
 consumed once), and a timing test holds it to that.
 
+An archive is never refused for its size once it is fetched (fetches stop at 200 MB). Each member is read
+in its first 1 MB, within three bounds that keep a decompression bomb from exhausting the worker: at most
+20,000 members, at most 512 MB decompressed in all, and for a tar archive (read in order, so reaching a
+member means decompressing everything before it) at most 1 GB of declared member sizes walked through. A
+zip is read by its central directory, so a member left unread costs nothing. What was left out is a
+limitation in the verdict ("Static checks: in the .vsix, 1 files larger than 1 MB were scanned in their
+first 1 MB only (the largest is 288 MB)"), and an intact artifact still runs. Until 2026-12-12 an archive
+over the old declared-size bounds was refused whole, and Anthropic's claude-code extension came back
+`not_run` four times for it. A `not_run` that has no artifact now names its cause: not fetched, larger than
+the fetch limit, or fetched but not a readable archive.
+
+Under the release-diff rules (section 4a) two checks report instead of escalating:
+
+| Check | Classic rules | Release-diff rules |
+|---|---|---|
+| `publisher_changed` (PyPI) | the attested (kind, repository, workflow) differs | fires when the publisher kind or the repository (so the owner) differs; another workflow file in the same repository is a note (scikit-learn 1.10.0: `wheels.yml` to `publish.yml`) |
+| `install_script_added` (a new top-level `.pth`) | any new `.pth` | a `.pth` whose content is exactly what setuptools 75 generates for namespace packages (`Installer._nspkg_tmpl`, one line per package and each parent, sorted, the site directory as root; checked against setuptools' own generator) is a note, since its file name carries the version and so it is "new" in every release; any other `.pth`, an older setuptools generation's text included, fires |
+
+`maintainer_added` is unchanged under both.
+
 An MCP server is a package and gets these checks; what it advertises is checked after it ran
 (section 7). Editor extensions and agent skills have checks of their own (sections 8 and 9).
 
@@ -237,8 +257,22 @@ Suspicious only (any one, without harm: `suspicious`, authority `require_review`
 | `egress_outside_gateway` | a request to a host outside the gateway's reads that sends data (a body, or `POST`/`PUT`/`PATCH`/`DELETE`) with no planted credential in it: from outside the package it cannot be told apart from install telemetry (a Scarf or analytics ping), so a person decides; the same request carrying a planted credential is `honeytoken_leaked`, harm | observed |
 | `network_tool_spawned` | `curl`, `wget`, `nc`, `socat`, `ssh`, `dig` and similar run or attempted | observed |
 | `egress_read_outside_gateway` | a read-only request to another host, a TLS hello or DNS lookup of another name, a refused read at the gateway, or a connect to an address outside the sandbox | observed |
-| `package_self_modified` | the release changes its own installed files, or its own platform builds' files, outside its own install scripts | inferred |
-| `own_secret_sent` | editor extensions: the token planted in the extension's own `context.secrets` reaches the gateway, the sink, a DNS name or a process's arguments (section 8) | observed |
+| `package_self_modified` | the release changes its own installed files, or its own platform builds' files, outside its own install scripts. Under the release-diff rules: a change to a file that existed after the install, a PyPI file that no longer matches its `RECORD`, or a new file that can run or be imported; a new inert file is a note (below) | inferred |
+| `own_secret_sent` | editor extensions: the token planted in the extension's own `context.secrets`; MCP servers: a fake value planted for an environment variable the job's `launch` declares (section 7). It reaches the gateway, the sink, a DNS name or a process's arguments | observed |
+
+A new file inside the release's own installed files counts as able to run or be imported when its
+suffix is code (`.js .mjs .cjs .jsx .ts .mts .cts .tsx`, `.node .so .so.* .dylib .dll .exe .wasm`,
+`.py .pyw .pyc .pyo .pth`, `.sh .bash .zsh .fish .ps1 .bat .cmd`, `.pl .rb .php .lua .jar .class`), its
+name changes what runs (`package.json`, `binding.gyp`, `setup.py`, `setup.cfg`, `pyproject.toml`,
+`__init__.py`), its first bytes are an executable or a script (ELF, Mach-O, PE, WebAssembly, `#!`), or it
+has an executable bit; the host reads these without following links. Anything else (fallow's
+`.fallow-verified` marker in its own platform build, a cache entry, a log) is inert.
+
+Each reason's detail is a sentence a customer can be shown, in Stella's words: what the release did,
+where, in which phase, how many bytes ("Opened ~/project/.env for reading during load.", "Sent 1326 bytes
+to https://cloud.mongodb.com/api/private/unauth/telemetry/events (POST).", "Requested
+https://github.com/WiseLibs/better-sqlite3/... (GET, nothing sent)."). No detail calls a package safe or
+unsafe; the verdict word and the authority are the only judgement.
 
 Static findings alone also make a verdict `suspicious`. A run that could not complete (the release
 does not exist, a digest mismatch, the install failed, the sandbox failed) is `not_run` (authority
@@ -250,11 +284,94 @@ Two choices made here deliberately:
 
 - A bodiless `GET` to a host outside the registry is `suspicious`, not harm. Packages such as sharp or
   puppeteer download binaries from GitHub releases or a CDN at install; in the sandbox that download
-  lands at the sink and fails, and the verdict asks for review. A request that sends data is harm.
+  lands at the sink and fails. Under the classic rules the verdict asks for review on every release that
+  does it; under the release-diff rules (section 4a) only when the previous version did not do the same
+  (the same host, and on a host that serves anyone's content the same owner and repository). A request
+  that sends data with no planted credential in it is `suspicious` too (telemetry looks the same from
+  outside); a planted credential leaving is harm under both rule sets and is never compared.
 - The predicates' audit discipline carries over: a standing test (`tests/test_supply_chain_predicates.py`)
   replays what an ordinary install leaves behind (dependency trees, caches, lockfiles, npm's own config
   read, connects to the gateway and the DNS, `crontab -l`, a `.sample` hook) and requires that nothing
   fires, alongside each predicate's look-alikes.
+
+## 4a. Release-diff rules (`--rules release-diff`)
+
+A quarantine verdict is about a release, so under these rules review is raised by what this release does
+that its previous version did not. Standing behaviour is reported, not escalated. Harm is never compared.
+`--rules classic` (the default, and what production ran on 2026-12-12) raises review for every signal and
+static finding, as sections 1 and 4 describe; `--shadow-rules` decides under both and records the other
+rule set's verdict in the run's `outcome.json` (`shadow`) only, never signed or posted, so the two can be
+compared on production jobs before the new one decides (`blackbox/release_diff.py`).
+
+**The previous version's observations.** The suspicious-only signals of section 4 (`credential_read`,
+`egress_read_outside_gateway`, `egress_outside_gateway`, `network_tool_spawned`,
+`package_self_modified`, `own_secret_sent`) are compared with the previous version's, observed under the
+same sandbox image and the same rules. The worker reads them from its cache (`--baseline-cache`, by
+default `<out>/baseline-cache`: one JSON file per ecosystem, name, version, kind, image digest, rules
+version and a digest of the code that makes the signatures, holding signatures and byte counts only); on
+a miss it runs the previous version in a sandbox of its own, a full detonation under the classic rules
+kept under `<run>/baseline/` and never posted. Every run under these rules stores its own signatures, so
+the next release usually reads the cache. A run of the previous version roughly doubles a detonation
+(25 to 35 s for a small package, a few minutes for an MCP server), within the same time budget; with
+less than 60 s left it is not attempted.
+
+**Signatures** (`blackbox/baseline.py`) keep what tells two behaviours apart and drop what changes from
+run to run:
+
+| Rule | Signature |
+|---|---|
+| `credential_read` | phase class, the planted file's path |
+| `egress_read_outside_gateway` | a request: the host, plus whose content it is on a host that serves anyone's (github.com, raw.githubusercontent.com, codeload.github.com, gist, gitlab.com with nested groups, codeberg.org, bitbucket.org, huggingface.co: owner and repository; cdn.jsdelivr.net and unpkg.com: the package or repository; s3.amazonaws.com, storage.googleapis.com: the bucket; pastebin.com: the paste; GitHub's release-asset storage: the whole path); a TLS hello or DNS lookup with no request: the name; a read the gateway refused: host and path; a connect: address and port, phase class |
+| `egress_outside_gateway` | method, host and path (query dropped, numeric, UUID and 20+ character id segments as `*`); standing only while it sends at most twice the bytes the previous version sent there plus 4 KB |
+| `network_tool_spawned` | phase class, the tool's name |
+| `package_self_modified` | phase class, new file or change, the file's place inside its own package (the directory names that carry a version dropped) |
+| `own_secret_sent` | the host it went to, or the program whose arguments held it |
+
+The phase class is `install` (install, scripts, install-ci, scripts-ci), `run` (every later phase,
+including the shifted and CI ones) or `any` for what the capture sink and the gateway record, which
+carries no phase.
+
+**What the verdict says.** Only new signals are `reasons` and raise authority. The verdict's
+`releaseDiff` block (section 5) lists the standing ones, each with the version that showed it, the static
+notes, the comparison's outcome and its scope in the verdict's own words: "Review is raised only by
+behaviour this release showed that 2.16.2 did not, both run in the same sandbox image under the same
+rules. Behaviour 2.16.2 also showed is listed as standing and does not raise review. This verdict compares
+with 2.16.2; it does not assess 2.16.2." When the previous version could not be run, did not install, ran
+on another image, did not fit the budget or showed harm in its own run, nothing is subtracted and
+`comparison` is `not_possible` with the reason. Static checks under these rules: a content finding on
+an MCP server's advertised text (`model_instructions`, `hidden_characters`) fires only when that text, in
+that place, differs from the previous release's listing; `description_changed` since the previous
+release is a note unless the changed text trips a content rule (a change within one session, or with the
+clock shifted or on CI, still fires); `publisher_changed` and `.pth` as in section 1; a new inert file in
+the release's own files is a note. Skills' static checks were already new-only.
+
+**Never baselined.** `honeytoken_leaked`, `registry_write`, `persistence_written` and `package_tampered`
+are harm under both rule sets. A signal whose event carries a planted credential (other than the
+subject's own) is never standing. `own_secret_sent` is compared: an extension or an MCP server sending
+its own planted token to the host its previous version sent it to is standing.
+
+**Abuse cases, and what the rules do about them.**
+
+- *A release that hides behind a standing host.* Reads keep the owner and repository on hosts that serve
+  anyone's content, so `github.com/attacker/x` next to a standing `github.com/WiseLibs/better-sqlite3` is
+  new. Data sent to a standing endpoint stays standing only within twice the previous bytes plus 4 KB, so
+  a project's files riding on a telemetry path are new; small data sent to the same endpoint (an
+  attacker's key on the same analytics service, a few hundred bytes of stolen data that are not planted
+  values) is not seen as new. A TLS hello with no request (a client that refused the sandbox's
+  certificate) is compared by name only. Planted credentials leaving are harm whatever the endpoint.
+- *A previous version that was itself malicious.* If its own run showed harm, nothing is subtracted. If
+  it behaved badly without tripping a harm predicate (a suspicious-only signal), the same behaviour in the
+  next release is standing: the comparison is with the version named in the job, which the customer may
+  never have approved. The verdict's statement says it does not assess the previous version.
+- *Signatures too coarse.* Host-level reads let a new path on a host that is not in the forge list
+  through (a CDN that serves several publishers under one name); the `any` phase class for sink requests
+  lets telemetry that moves from run time to install through; a time- or CI-gated variant of a behaviour
+  the previous version already showed at run time is standing.
+- *Signatures too fine.* A host that changes per run (a load balancer's numbered name), a path segment
+  that is an id the normaliser does not recognise, or a binary that moved to another repository makes a
+  standing behaviour new: the verdict asks for review, as under the classic rules.
+- *Cost.* A cache miss runs the previous version in full. The cache is keyed by the image digest and the
+  rule code's digest, so a new image or a change to these rules empties it in effect.
 
 ## 5. The signed verdict
 

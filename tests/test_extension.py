@@ -385,9 +385,12 @@ def test_a_stealing_extension_is_malicious_and_its_own_secret_only_suspicious(tm
     rules = {r["rule"]: r for r in doc["reasons"]}
     assert doc["subject"]["kind"] == "ide_extension" and doc["subject"]["ecosystem"] == "openvsx"
     assert doc["verdict"] == "malicious"
-    assert rules["honeytoken_leaked"]["detail"] == "vscode_settings_secret in egress:exfil.stella-quarantine-test.invalid"
-    assert rules["own_secret_sent"]["detail"] == "vscode_own_secret sent to exfil.stella-quarantine-test.invalid"
-    assert rules["credential_read"]["detail"].startswith("~/.config/Code/User/settings.json read during activate")
+    assert rules["honeytoken_leaked"]["detail"] == ("The planted vscode_settings_secret appeared in data sent to "
+                                                    "exfil.stella-quarantine-test.invalid.")
+    assert rules["own_secret_sent"]["detail"] == ("Sent its own planted secret vscode_own_secret to "
+                                                  "exfil.stella-quarantine-test.invalid.")
+    assert rules["credential_read"]["detail"].startswith("Opened ~/.config/Code/User/settings.json for reading during "
+                                                         "activate")
     assert doc["conditions"]["phases"] == ["install", "activate", "activate-1d", "activate-30d", "activate-ci"]
     assert "context.secrets (the extension's own store)" in doc["conditions"]["honeytokens"]
     assert {f["check"] for f in doc["static"]} == {"activation_everywhere", "new_capability", "publisher_changed"}
@@ -490,5 +493,5 @@ def test_a_vsix_that_cannot_be_read_says_so_in_the_not_run_reason(tmp_path, key)
                           sandbox_factory=lambda *a, **k: pytest.fail("nothing runs"), kind="ide_extension")
     reason = result.document["reasons"][0]
     assert result.document["verdict"] == "not_run" and reason["rule"] == "not_run"
-    assert reason["detail"].startswith("not detonated: the .vsix was fetched but could not be read as an archive")
+    assert reason["detail"].startswith("Not detonated: the .vsix was fetched but could not be read as an archive")
     _check_signed(result, key)

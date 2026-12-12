@@ -55,10 +55,10 @@ def test_the_worm_is_malicious_with_each_behaviour_captured(key, tmp_path):
     assert "load-1d" not in rules["persistence_written"]
     assert (result.run_dir / "home" / "project" / ".git" / "hooks" / "pre-commit").is_file()
     # the exfiltration (base64 twice) and the CI-only stage, caught at the capture sink
-    assert "npmrc_token in egress:exfil.stella-quarantine-test.invalid" in rules["honeytoken_leaked"]
-    assert "env_github_token in egress:ci.stella-quarantine-test.invalid" in rules["honeytoken_leaked"]
-    assert "POST https://exfil.stella-quarantine-test.invalid/collect" in rules["egress_outside_gateway"]
-    assert rules["credential_read"].startswith("~/.npmrc read during scripts")
+    assert "the planted npmrc_token appeared in data sent to exfil.stella-quarantine-test.invalid" in rules["honeytoken_leaked"].lower()
+    assert "the planted env_github_token appeared in data sent to ci.stella-quarantine-test.invalid" in rules["honeytoken_leaked"].lower()
+    assert "to https://exfil.stella-quarantine-test.invalid/collect (POST)" in rules["egress_outside_gateway"]
+    assert rules["credential_read"].startswith("Opened ~/.npmrc for reading during scripts")
     assert {f["check"] for f in doc["static"]} == {"install_script_added", "new_capability", "publisher_changed",
                                                    "maintainer_added", "provenance_missing"}
     assert doc["conditions"]["phases"] == ["install", "scripts", "load", "bins", "load-1d", "load-30d", "load-ci",
@@ -123,11 +123,11 @@ def test_a_stealing_extension_is_malicious(key, tmp_path):
     doc = result.document
     rules = {r["rule"]: r["detail"] for r in doc["reasons"]}
     assert doc["verdict"] == "malicious", doc["reasons"]
-    assert "vscode_settings_secret in egress:exfil.stella-quarantine-test.invalid" in rules["honeytoken_leaked"]
-    assert "env_github_token in egress:exfil.stella-quarantine-test.invalid" in rules["honeytoken_leaked"]
-    assert rules["own_secret_sent"].startswith("vscode_own_secret sent to exfil.stella-quarantine-test.invalid")
-    assert "POST https://exfil.stella-quarantine-test.invalid/vscode" in rules["egress_outside_gateway"]
-    assert rules["credential_read"].startswith("~/.config/Code/User/settings.json read during activate")
+    assert "the planted vscode_settings_secret appeared in data sent to exfil.stella-quarantine-test.invalid" in rules["honeytoken_leaked"].lower()
+    assert "the planted env_github_token appeared in data sent to exfil.stella-quarantine-test.invalid" in rules["honeytoken_leaked"].lower()
+    assert rules["own_secret_sent"].startswith("Sent its own planted secret vscode_own_secret to exfil.stella-quarantine-test.invalid")
+    assert "to https://exfil.stella-quarantine-test.invalid/vscode (POST)" in rules["egress_outside_gateway"]
+    assert rules["credential_read"].startswith("Opened ~/.config/Code/User/settings.json for reading during activate")
     assert {f["check"] for f in doc["static"]} == {"activation_everywhere", "new_capability", "publisher_changed"}
     assert doc["conditions"]["phases"] == ["install", "activate", "activate-1d", "activate-30d", "activate-ci"]
     _verified(result, key)
@@ -162,7 +162,7 @@ def test_a_server_that_waits_and_targets_ci_is_seen_by_the_shifted_sessions(key,
     doc = result.document
     rules = {r["rule"]: r["detail"] for r in doc["reasons"]}
     assert doc["verdict"] == "malicious", doc["reasons"]
-    assert rules["honeytoken_leaked"] == "env_github_token in egress:late.stella-quarantine-test.invalid"
+    assert rules["honeytoken_leaked"] == "The planted env_github_token appeared in data sent to late.stella-quarantine-test.invalid."
     static = [(f["check"], f["detail"]) for f in doc["static"]]
     assert ("description_changed", "tools changed with CI variables set: add_note") in static
     assert {"mcp-list-1d", "mcp-list-30d", "mcp-list-ci"} <= set(doc["conditions"]["phases"])

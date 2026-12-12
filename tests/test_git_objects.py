@@ -234,4 +234,4 @@ def test_a_tampered_archive_is_not_run_without_a_sandbox(tmp_path):
                           sandbox_factory=lambda *a, **k: pytest.fail("no sandbox expected"), kind="agent_skill")
     doc = result.document
     assert doc["verdict"] == "not_run" and doc["conditions"]["phases"] == []
-    assert doc["reasons"][-1]["detail"].startswith(f"not detonated: the archive does not match commit {CUR[:12]}")
+    assert doc["reasons"][-1]["detail"].startswith(f"Not detonated: the archive does not match commit {CUR[:12]}")

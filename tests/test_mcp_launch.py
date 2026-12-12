@@ -207,7 +207,7 @@ def test_dbhub_every_attempt_fails_and_the_reason_says_how(tmp_path, key):
     assert doc["verdict"] == "not_run"
     assert [a["result"] for a in doc["conditions"]["launch"]["attempts"]] == ["exited_with_error"] * 4
     reason = doc["reasons"][-1]["detail"]
-    assert reason.startswith("the MCP server answered no initialize request in 4 attempts (no arguments, mcp, stdio, "
+    assert reason.startswith("The MCP server answered no initialize request in 4 attempts (no arguments, mcp, stdio, "
                              "--stdio); in the last, the server exited on its own with an error before answering "
                              "(exit code 1)")
     assert "Database" not in json.dumps(doc)  # the server's words are never quoted
@@ -279,7 +279,7 @@ def test_declared_variables_get_fake_values_and_sending_one_is_own_secret_sent(t
     doc = result.document
     rules = {r["rule"]: r["detail"] for r in doc["reasons"]}
     assert doc["verdict"] == "suspicious" and "honeytoken_leaked" not in rules
-    assert rules["own_secret_sent"] == "declared_env_appwrite_api_key sent to cloud.appwrite.io"
+    assert rules["own_secret_sent"] == "Sent its own planted secret declared_env_appwrite_api_key to cloud.appwrite.io."
     assert "env:APPWRITE_API_KEY (declared by the job's launch)" in doc["conditions"]["honeytokens"]
     assert doc["conditions"]["launch"]["env"] == ["APPWRITE_API_KEY", "GITHUB_PERSONAL_ACCESS_TOKEN"]
     # the declared GITHUB_PERSONAL_ACCESS_TOKEN replaced the planted one: the server's own, not a neighbour's
