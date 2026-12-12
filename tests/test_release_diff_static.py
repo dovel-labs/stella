@@ -1,6 +1,6 @@
 """Static findings under the release-diff rules (blackbox/release_diff.py): a finding fires only for what is new or
 changed since the previous release; what the previous release already had is a note. One regression test per
-production case of 2026-12-12 (stella-private/quarantine/production-first-70-2026-12-12.json), with the export's
+production case of 2026-12-12, with the export's
 details as the fixtures' content, and each changed rule's look-alikes, which must still fire."""
 
 from __future__ import annotations

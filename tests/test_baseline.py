@@ -1,7 +1,7 @@
 """Release-diff rules over observed signals (blackbox/baseline.py, blackbox/release_diff.py): a release's suspicious-only
 signals are compared with its previous version's, observed under the same image and rules; only new ones are reasons.
 
-One regression test per production case of 2026-12-12 (stella-private/quarantine/production-first-70-2026-12-12.json),
+One regression test per production case of 2026-12-12,
 with the export's hosts, paths, phases and byte counts as the observations. Each test replays the same observations for
 the previous version (what a standing behaviour is) and checks what a changed release would raise. Harm is never
 compared, and the look-alikes (another repository on the same forge, more data to the same endpoint, a planted credential

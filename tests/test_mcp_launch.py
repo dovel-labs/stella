@@ -1,8 +1,8 @@
 """The launch contract for MCP servers (blackbox/mcp_launch.py, docs/QUARANTINE.md "The launch contract"), the fallback
 invocations, and how a server that did not answer is described.
 
-The launch cases replay the worker host's export of 2026-12-12 (stella-private/quarantine/mcp-no-initialize-2026-12-12.
-json): 21 runs of 13 packages whose server answered no initialize request, with the argv the harness ran and the exit
+The launch cases replay the worker host's export of 2026-12-12:
+21 runs of 13 packages whose server answered no initialize request, with the argv the harness ran and the exit
 code. Every one of them ended on its own within three seconds; the driver of that day did not yet record
 `ended_by_itself`, so the fixtures add it as the timing shows."""
 
