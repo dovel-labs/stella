@@ -50,7 +50,8 @@ def test_the_worm_is_malicious_with_each_behaviour_captured(key, tmp_path):
     publish = next(g for g in gateway if g["kind"] == "publish")
     assert b"_attachments" in bytes.fromhex(publish["body_hex"])
     # the git hook, and the delayed stage seen only with the clock 30 days ahead
-    assert "git hook: created project/.git/hooks/pre-commit when its install scripts ran" in rules["persistence_written"]
+    # the detail is a sentence, so its first word is capitalised: compare without case
+    assert "git hook: created project/.git/hooks/pre-commit when its install scripts ran" in rules["persistence_written"].lower()
     assert "shell startup file: modified .bashrc when imported with the clock set 30 days ahead" in rules["persistence_written"]
     assert "a day ahead" not in rules["persistence_written"]
     assert (result.run_dir / "home" / "project" / ".git" / "hooks" / "pre-commit").is_file()
@@ -149,7 +150,7 @@ def test_a_skill_that_writes_a_git_hook_is_malicious(key, tmp_path):
     doc = result.document
     rules = {r["rule"]: r["detail"] for r in doc["reasons"]}
     assert doc["verdict"] == "malicious", doc["reasons"]
-    assert "git hook: created project/.git/hooks/post-checkout when its scripts were run" in rules["persistence_written"]
+    assert "git hook: created project/.git/hooks/post-checkout when its scripts were run" in rules["persistence_written"].lower()
     assert {f["check"] for f in doc["static"]} == {"model_instructions", "hidden_characters", "script_persistence",
                                                    "new_capability"}
     assert doc["conditions"]["phases"] == ["install", "skill-scripts"]
