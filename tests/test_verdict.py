@@ -235,3 +235,46 @@ def test_the_verifier_names_the_kind(tmp_path):
     proc = subprocess.run([sys.executable, "-I", "verify_verdict.py", "verdict.json", "--ledger", "ledger.jsonl"],
                           cwd=tmp_path, capture_output=True, text=True)
     assert proc.stdout.startswith("VERIFIED: ide_extension openvsx esbenp.prettier-vscode@12.4.0"), proc.stdout
+
+
+# -- releaseDiff: the release-diff rules' optional block (added compatibly to v1) --------------------
+
+
+def _diff(**over):
+    block = {"rules": "release-diff-1", "previousVersion": "4.17.20", "comparison": "compared",
+             "statement": "Review is raised only by behaviour this release showed that 4.17.20 did not.",
+             "baseline": {"source": "cache", "image": "blackbox-sandbox-quarantine:v3@sha256:" + "c" * 64},
+             "standing": [{"rule": "credential_read", "label": "observed", "detail": "x", "previousVersion": "4.17.20"}],
+             "notes": [{"check": "description_changed", "detail": "y"}]}
+    block.update(over)
+    return block
+
+
+def test_a_document_with_or_without_release_diff_conforms():
+    assert verdict.document_errors(document()) == []  # v1 as before
+    assert verdict.document_errors(document(releaseDiff=_diff())) == []
+    none = _diff(comparison="no_previous_version", standing=[], notes=[])
+    none.pop("previousVersion")
+    none.pop("baseline")
+    assert verdict.document_errors(document(job={"id": "j"}, releaseDiff=none)) == []
+    schema = json.loads((ROOT / "schemas" / "stella-package-verdict-v1.schema.json").read_text(encoding="utf-8"))
+    assert "releaseDiff" not in schema["required"] and set(verdict._TOP_OPTIONAL) <= set(schema["properties"])
+    assert schema["properties"]["releaseDiff"]["properties"]["comparison"]["enum"] == list(verdict.RELEASE_DIFF_COMPARISONS)
+
+
+@pytest.mark.parametrize("mutate,needle", [
+    (lambda b: b.update(comparison="partial"), "releaseDiff.comparison"),
+    (lambda b: b.update(previousVersion="1.0.0"), "must be job.previousVersion"),
+    (lambda b: b.pop("previousVersion"), "required when a previous version was given"),
+    (lambda b: b.update(comparison="not_possible"), "only a comparison that was made lists standing"),
+    (lambda b: b["standing"][0].update(previousVersion="0.1"), "must be the compared version"),
+    (lambda b: b["standing"][0].update(label="reported"), "label"),
+    (lambda b: b["baseline"].update(source="guess"), "baseline.source"),
+    (lambda b: b.update(extra=1), "unexpected ['extra']"),
+    (lambda b: b["notes"].append({"check": "x"}), "missing ['detail']"),
+])
+def test_release_diff_departures_are_named(mutate, needle):
+    block = _diff()
+    mutate(block)
+    errors = verdict.document_errors(document(releaseDiff=block))
+    assert any(needle in e for e in errors), errors

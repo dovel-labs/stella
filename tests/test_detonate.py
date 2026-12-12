@@ -563,3 +563,22 @@ def test_drop_privileges_uses_host_uid_when_non_root(monkeypatch):
     monkeypatch.setattr(det.os, "getuid", lambda: 0, raising=False)
     monkeypatch.setattr(det.os, "getgid", lambda: 0, raising=False)
     assert det.drop_privileges_argv() == det.DROP_PRIVILEGES
+
+
+# -- the rule sets: classic decides by default, release-diff adds its block, the shadow is recorded ---
+
+
+def test_classic_rules_decide_by_default_and_the_document_has_no_release_diff(tmp_path, key):
+    result, _ = _run(tmp_path, key, {"install": install_demo})
+    assert "releaseDiff" not in result.document and result.outcome["rules"] == "classic"
+    assert "shadow" not in result.outcome
+
+
+def test_release_diff_rules_add_their_block_and_the_shadow_is_recorded(tmp_path, key):
+    result, _ = _run(tmp_path, key, {"install": install_demo}, rules="release-diff", shadow_rules=True)
+    block = result.document["releaseDiff"]
+    assert block["rules"] == "release-diff-1" and block["previousVersion"] == "1.0.0"
+    assert result.outcome["shadow"]["rules"] == "classic" and result.outcome["shadow"]["verdict"] == "no_harm_observed"
+    _check_signed(result, key)
+    with pytest.raises(ValueError):
+        _run(tmp_path / "x", key, {"install": install_demo}, rules="lenient")

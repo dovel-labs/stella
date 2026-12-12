@@ -147,6 +147,59 @@
         "keyId": { "type": "string", "minLength": 1 }
       }
     },
+    "releaseDiff": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional (added compatibly to v1; a document without it is a verdict exactly as before). Present when the release-diff rules decided: review is raised only by what this release did that its previous version did not, both observed in the same sandbox image under the same rules. standing lists the suspicious-only signals the previous version also showed (they did not raise review); notes lists static observations reported without raising review. Harm is never compared. The verdict compares with previousVersion; it does not assess previousVersion.",
+      "required": ["rules", "comparison", "statement", "standing", "notes"],
+      "properties": {
+        "rules": { "type": "string", "minLength": 1, "description": "The rule set's version, e.g. release-diff-1." },
+        "previousVersion": { "type": "string", "minLength": 1, "description": "Equals job.previousVersion; required unless comparison is no_previous_version." },
+        "comparison": {
+          "enum": ["compared", "not_possible", "no_previous_version"],
+          "description": "compared: the previous version's observations were available and subtracted. not_possible: a previous version was named but could not be run or had no usable observations (or showed harm); nothing was subtracted. no_previous_version: none was named."
+        },
+        "statement": { "type": "string", "minLength": 1, "description": "The comparison's scope in plain words." },
+        "baseline": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["source", "image"],
+          "description": "Where the previous version's observations came from: a run in the same sandbox for this verdict, or the worker's cache of an earlier run under the same image and rules.",
+          "properties": {
+            "source": { "enum": ["sandbox_run", "cache"] },
+            "image": { "type": "string", "minLength": 1 },
+            "runId": { "type": "string", "minLength": 1 }
+          }
+        },
+        "standing": {
+          "type": "array",
+          "description": "Empty unless comparison is compared.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["rule", "label", "detail", "previousVersion"],
+            "properties": {
+              "rule": { "type": "string", "minLength": 1 },
+              "label": { "enum": ["observed", "inferred"] },
+              "detail": { "type": "string" },
+              "previousVersion": { "type": "string", "minLength": 1, "description": "The version that showed the same signal." }
+            }
+          }
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["check", "detail"],
+            "properties": {
+              "check": { "type": "string", "minLength": 1 },
+              "detail": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
     "decidedAt": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?(Z|\\+00:00)$" },
     "limitations": {
       "type": "array",

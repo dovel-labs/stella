@@ -63,6 +63,11 @@ RECORD_FIELDS = ("index", "t_ns", "kind", "label", "body", "prev_hash")
 
 _TOP = ("schema", "subject", "job", "verdict", "authority", "reasons", "static", "conditions", "ledger",
         "decidedAt", "limitations")
+# Optional fields added compatibly to v1 (a document without them is exactly as before): `releaseDiff`, what the
+# release-diff rules compared with the previous version (blackbox/release_diff.py).
+_TOP_OPTIONAL = ("releaseDiff",)
+RELEASE_DIFF_COMPARISONS = ("compared", "not_possible", "no_previous_version")
+BASELINE_SOURCES = ("sandbox_run", "cache")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HEX16 = re.compile(r"[0-9a-f]{16}")
 _HEX = re.compile(r"(?:[0-9a-f]{2})+")
@@ -137,7 +142,7 @@ def document_errors(doc: Any) -> list[str]:
     out: list[str] = []
     if not isinstance(doc, dict):
         return ["document is not an object"]
-    _keys(doc, _TOP, (), "document", out)
+    _keys(doc, _TOP, _TOP_OPTIONAL, "document", out)
     _floats(doc, "document", out)
     if doc.get("schema") != SCHEMA:
         out.append(f"schema: expected {SCHEMA!r}")
@@ -269,6 +274,8 @@ def document_errors(doc: Any) -> list[str]:
             out.append("ledger.head: expected 64 lowercase hex characters")
         _int(ledger.get("records"), "ledger.records", out, minimum=1)
         _str(ledger.get("keyId"), "ledger.keyId", out)
+    if "releaseDiff" in doc:
+        _release_diff_errors(doc["releaseDiff"], doc.get("job"), out)
     if not _is_utc_time(doc.get("decidedAt")):
         out.append("decidedAt: expected an ISO-8601 UTC time such as 2026-11-20T12:00:00Z")
     limitations = doc.get("limitations")
@@ -276,6 +283,66 @@ def document_errors(doc: Any) -> list[str]:
     if isinstance(limitations, list) and not limitations:
         out.append("limitations: must say what the run could not see")
     return out
+
+
+def _release_diff_errors(block: Any, job: Any, out: list[str]) -> None:
+    where = "releaseDiff"
+    if not isinstance(block, dict):
+        out.append(f"{where}: expected an object")
+        return
+    _keys(block, ("rules", "comparison", "statement", "standing", "notes"), ("previousVersion", "baseline"), where, out)
+    _str(block.get("rules"), f"{where}.rules", out)
+    _str(block.get("statement"), f"{where}.statement", out)
+    if block.get("comparison") not in RELEASE_DIFF_COMPARISONS:
+        out.append(f"{where}.comparison: expected one of {list(RELEASE_DIFF_COMPARISONS)}")
+    previous = block.get("previousVersion")
+    if "previousVersion" in block:
+        _str(previous, f"{where}.previousVersion", out)
+        if isinstance(job, dict) and job.get("previousVersion") != previous:
+            out.append(f"{where}.previousVersion: must be job.previousVersion")
+    if block.get("comparison") in ("compared", "not_possible") and "previousVersion" not in block:
+        out.append(f"{where}.previousVersion: required when a previous version was given")
+    baseline = block.get("baseline")
+    if "baseline" in block:
+        if not isinstance(baseline, dict):
+            out.append(f"{where}.baseline: expected an object")
+        else:
+            _keys(baseline, ("source", "image"), ("runId",), f"{where}.baseline", out)
+            if baseline.get("source") not in BASELINE_SOURCES:
+                out.append(f"{where}.baseline.source: expected one of {list(BASELINE_SOURCES)}")
+            _str(baseline.get("image"), f"{where}.baseline.image", out)
+            if "runId" in baseline:
+                _str(baseline["runId"], f"{where}.baseline.runId", out)
+    standing = block.get("standing")
+    if not isinstance(standing, list):
+        out.append(f"{where}.standing: expected a list")
+    else:
+        if standing and block.get("comparison") != "compared":
+            out.append(f"{where}.standing: only a comparison that was made lists standing signals")
+        for i, item in enumerate(standing):
+            at = f"{where}.standing[{i}]"
+            if not isinstance(item, dict):
+                out.append(f"{at}: expected an object")
+                continue
+            _keys(item, ("rule", "label", "detail", "previousVersion"), (), at, out)
+            _str(item.get("rule"), f"{at}.rule", out)
+            if item.get("label") not in LABELS:
+                out.append(f"{at}.label: expected one of {list(LABELS)}")
+            _str(item.get("detail"), f"{at}.detail", out, empty_ok=True)
+            if item.get("previousVersion") != previous:
+                out.append(f"{at}.previousVersion: must be the compared version")
+    notes = block.get("notes")
+    if not isinstance(notes, list):
+        out.append(f"{where}.notes: expected a list")
+    else:
+        for i, item in enumerate(notes):
+            at = f"{where}.notes[{i}]"
+            if not isinstance(item, dict):
+                out.append(f"{at}: expected an object")
+                continue
+            _keys(item, ("check", "detail"), (), at, out)
+            _str(item.get("check"), f"{at}.check", out)
+            _str(item.get("detail"), f"{at}.detail", out, empty_ok=True)
 
 
 def signing_message(document: dict[str, Any]) -> bytes:

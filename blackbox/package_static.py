@@ -442,13 +442,16 @@ class StaticResult:
     # why there is no payload, in words a verdict can carry: the artifact could not be fetched, was larger than the worker
     # fetches, or was fetched but is not a readable archive (different causes, which a not_run reason must not merge)
     unavailable: str | None = None
+    # findings the release-diff rules report as notes rather than escalate (blackbox/release_diff.py): each
+    # {"check", "detail" (the note's words), "classic_detail" (the finding's words under the classic rules), "why"}
+    demoted: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {"ecosystem": self.ecosystem, "name": self.name, "version": self.version, "previous": self.previous,
                 "found": self.found, "missing_release": self.missing_release, "previous_found": self.previous_found,
                 "artifacts": self.artifacts, "findings": self.findings, "notes": self.notes,
                 "mismatch": self.mismatch, "other_files": self.other_files, "extra": self.extra,
-                "unavailable": self.unavailable}
+                "unavailable": self.unavailable, "demoted": self.demoted}
 
 
 def _filename(url: str) -> str:

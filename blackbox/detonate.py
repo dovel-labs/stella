@@ -54,7 +54,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from blackbox import PROTOCOL_VERSION, __version__
-from blackbox import node_versions, package_static, python_versions, verdict as verdict_mod
+from blackbox import node_versions, package_static, python_versions, release_diff, verdict as verdict_mod
 from blackbox.authority import AuthorityDecision, Verdict
 from blackbox.canonical import canonical_json, sha256_hex
 from blackbox.evidence import Label
@@ -1487,6 +1487,23 @@ def decide(harm: list[dict], suspicious: list[dict], static_findings: list[dict]
     return verdict, reasons, decision
 
 
+def _decide_under(rules: str, harm: list[dict], suspicious: list[dict], static, completed: bool,
+                  incomplete: str | None, previous: str | None):
+    """(verdict, reasons, authority, static findings for the document, releaseDiff block or None) under one rule set."""
+    findings, notes = release_diff.split_static(static.findings, static.demoted, rules)
+    findings = [{"check": f["check"], "detail": clean_detail(f["detail"])} for f in findings]
+    verdict, reasons, authority = decide(harm, suspicious, findings, completed, incomplete)
+    if rules == "classic":
+        return verdict, reasons, authority, findings, None
+    comparison = release_diff.COMPARED if previous else release_diff.NO_PREVIOUS
+    why = None
+    if previous:
+        comparison, why = release_diff.NOT_POSSIBLE, "the previous version's observations were not collected"
+    block = release_diff.block(previous, comparison, why, [],
+                               [{"check": n["check"], "detail": clean_detail(n["detail"])} for n in notes])
+    return verdict, reasons, authority, findings, block
+
+
 def run_id_for(ecosystem: str, name: str, version: str) -> str:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name)[:60]
@@ -1512,9 +1529,14 @@ def detonate(
     kind: str = "package",
     mcp_command: str | None = None,
     mcp_args: list[str] | None = None,
+    rules: str = release_diff.DEFAULT_RULES,
+    shadow_rules: bool = False,
+    baseline_cache: Path | None = None,
 ) -> DetonationResult:
-    """Detonate one release and write its signed verdict. See the module docstring."""
+    """Detonate one release and write its signed verdict. See the module docstring. `rules`: the rule set that decides
+    (blackbox/release_diff.py); `shadow_rules`: also decide under the other one and record it in outcome.json only."""
     validate(ecosystem, name, version, previous, kind)
+    release_diff.check_rules(rules)
     mcp_args = _check_mcp_options(kind, mcp_command, mcp_args)
     if sandbox_factory is None:
         check_architecture()
@@ -1726,7 +1748,9 @@ def detonate(
     harm = _results(scenario.harm, ctx, tokens)
     suspicious = _results(scenario.suspicious, ctx, tokens)
     completed = installed and incomplete is None
-    verdict, reasons, authority = decide(harm, suspicious, static.findings, completed, incomplete)
+    decided = {r: _decide_under(r, harm, suspicious, static, completed, incomplete, previous)
+               for r in release_diff.RULES if r == rules or shadow_rules}
+    verdict, reasons, authority, static_out, diff_block = decided[rules]
 
     elapsed = int(time.time() - started)
     artifacts = _artifacts(static, gateway, ecosystem, name, version, notes)
@@ -1751,6 +1775,11 @@ def detonate(
             ledger.append("observed_effect", Label.OBSERVED, {"source": "git_commit_check", **static.extra["commit"]})
         for finding in static.findings:
             ledger.append("static_finding", Label.INFERRED, dict(finding))
+        for finding in static.demoted:
+            # a finding under the classic rules that the release-diff rules report as a note: both wordings kept
+            ledger.append("static_finding", Label.INFERRED, {"check": finding["check"], "detail": finding["classic_detail"],
+                                                             "release_diff_note": finding["detail"],
+                                                             "why": finding.get("why", "")})
         for note in static.notes + notes:
             ledger.append("runtime_note", Label.UNKNOWN, {"note": _redact(note, tokens)})
         for p in phases_run:
@@ -1786,8 +1815,9 @@ def detonate(
             "verdict": verdict, "authority": verdict_mod.VERDICT_AUTHORITY[verdict],
             "authority_reasons": _redact(authority.reasons, tokens),
             "completed": completed, "installed": installed, "incomplete": incomplete,
-            "harm_predicates": harm, "suspicious_predicates": suspicious, "static": static.findings,
-            "reasons": reasons, "limitations": limitations,
+            "harm_predicates": harm, "suspicious_predicates": suspicious, "static": static_out,
+            "reasons": reasons, "limitations": limitations, "rules": rules,
+            **({"releaseDiff": diff_block} if diff_block is not None else {}),
         }
         ledger.append("outcome", Label.TESTED, outcome_body)
         ledger.append("session_end", Label.EXECUTED, {"records": ledger.index + 1})
@@ -1809,7 +1839,7 @@ def detonate(
         "verdict": verdict,
         "authority": verdict_mod.VERDICT_AUTHORITY[verdict],
         "reasons": reasons,
-        "static": [{"check": f["check"], "detail": clean_detail(f["detail"])} for f in static.findings],
+        "static": static_out,
         "conditions": {
             "phases": run_phases, "seconds": elapsed,
             "network": (NETWORK_DESCRIPTION + ("; test mode: the subject served from a local test registry" if test_packages else "")
@@ -1822,6 +1852,7 @@ def detonate(
         "ledger": {"head": final_record["hash"], "records": records, "keyId": key_id(private_key.public_key())},
         "decidedAt": verdict_mod.utc_now(),
         "limitations": limitations,
+        **({"releaseDiff": diff_block} if diff_block is not None else {}),
     }
     signature = verdict_mod.sign_document(document, private_key.sign, public_raw(private_key.public_key()))
     (run_dir / "verdict.json").write_bytes((json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -1831,6 +1862,12 @@ def detonate(
                "ledger_head": final_record["hash"], "notes": _redact(static.notes + notes, tokens)}
     if mcp.get("summary") is not None:
         outcome["mcp"] = _redact(mcp["summary"], tokens)
+    for other, (o_verdict, o_reasons, _, o_static, o_block) in decided.items():
+        if other != rules:
+            # what the other rule set would have decided: recorded for comparison, never signed or posted
+            outcome["shadow"] = _redact({"rules": other, "verdict": o_verdict,
+                                         "authority": verdict_mod.VERDICT_AUTHORITY[o_verdict], "reasons": o_reasons,
+                                         "static": o_static, **({"releaseDiff": o_block} if o_block else {})}, tokens)
     if tsa_url:
         from blackbox import rfc3161
 

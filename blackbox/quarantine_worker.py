@@ -239,7 +239,8 @@ def ledger_upload(ledger_path: Path) -> str | None:
 
 def process_job(client: DarwinClient, job: dict[str, Any], key_path: Path, out_dir: Path, seconds: int,
                 detonate_fn: Callable[..., Any], log: Callable[[str], None],
-                sleep: Callable[[float], None] = time.sleep, test_packages: Path | None = None) -> str:
+                sleep: Callable[[float], None] = time.sleep, test_packages: Path | None = None,
+                rules: dict[str, Any] | None = None) -> str:
     """Detonate one claimed job and answer Darwin. Returns what happened, for the log. `test_packages`: test mode."""
     job_id = job.get("id")
     problem = job_problem(job)
@@ -262,7 +263,8 @@ def process_job(client: DarwinClient, job: dict[str, Any], key_path: Path, out_d
         result = detonate_fn(job["ecosystem"], job["name"], job["version"], key_path, out_dir,
                              previous=job.get("previousVersion") or None, job_id=job_id, job_artifacts=artifacts,
                              seconds=seconds, keep_home=False, kind=job.get("kind", "package"),
-                             **({} if test_packages is None else {"test_packages": Path(test_packages)}))
+                             **({} if test_packages is None else {"test_packages": Path(test_packages)}),
+                             **(rules or {}))
     except Exception as exc:  # no verdict could be produced: tell Darwin, keep the lease honest
         reason = f"detonation failed before a verdict existed: {type(exc).__name__}: {str(exc)[:300]}"
         status, why = client.post_fail(job_id, reason, sleep)
@@ -282,7 +284,8 @@ def run_worker(darwin_url: str, key_path: Path, out_dir: Path, once: bool, worke
                docker_check: Callable[[], bool] | None = None, max_jobs: int | None = None,
                arch_check: Callable[[], str | None] | None = None, ca_check: Callable[[], str | None] | None = None,
                log: Callable[[str], None] | None = None, sleep: Callable[[float], None] = time.sleep,
-               test_packages: Path | None = None, sweep: Callable[[], list[str]] | None = None) -> int:
+               test_packages: Path | None = None, sweep: Callable[[], list[str]] | None = None,
+               rules: str = "classic", shadow_rules: bool = False, baseline_cache: Path | None = None) -> int:
     """Claim and detonate until there is nothing to do (`once`: at most one job) or forever (loop). `test_packages`:
     test mode (the module docstring). `sweep`: what removes the sandboxes killed processes left (default: the docker
     runtime's sweep_orphans when detonating for real), before every claim."""
@@ -327,6 +330,18 @@ def run_worker(darwin_url: str, key_path: Path, out_dir: Path, once: bool, worke
     detonate_fn = detonate_fn or det.detonate
     seconds = seconds or det.DEFAULT_SECONDS
     Path(out_dir).mkdir(parents=True, exist_ok=True)
+    # the rule set that decides, and the other one in the shadow (blackbox/release_diff.py); passed to the detonation only
+    # when it is not the default, so a detonate_fn that predates them keeps working
+    from blackbox import release_diff
+
+    release_diff.check_rules(rules)
+    rule_options: dict[str, Any] = {}
+    if rules != release_diff.DEFAULT_RULES:
+        rule_options["rules"] = rules
+    if shadow_rules:
+        rule_options["shadow_rules"] = True
+    if rule_options:
+        rule_options["baseline_cache"] = Path(baseline_cache) if baseline_cache else Path(out_dir) / "baseline-cache"
     done = 0
     backoff = poll_seconds
     while True:
@@ -361,7 +376,8 @@ def run_worker(darwin_url: str, key_path: Path, out_dir: Path, once: bool, worke
                 return done
             sleep(poll_seconds)
             continue
-        log(process_job(client, job, Path(key_path), Path(out_dir), seconds, detonate_fn, log, sleep, test_packages))
+        log(process_job(client, job, Path(key_path), Path(out_dir), seconds, detonate_fn, log, sleep, test_packages,
+                        rule_options))
         done += 1
         if once or (max_jobs is not None and done >= max_jobs):
             return done

@@ -862,7 +862,7 @@ def cmd_detonate(args) -> int:
         args.ecosystem, args.package, args.version, Path(args.key), Path(args.out), previous=args.previous,
         seconds=args.seconds, test_packages=Path(args.test_packages) if args.test_packages else None,
         keep_home=not args.discard_home, tsa_url=args.tsa, kind=args.kind, mcp_command=args.mcp_command,
-        mcp_args=args.mcp_arg,
+        mcp_args=args.mcp_arg, rules=args.rules, shadow_rules=args.shadow_rules,
     )
     doc = result.document
     kind = doc["subject"].get("kind", "package")
@@ -903,11 +903,21 @@ def cmd_quarantine_worker(args) -> int:
     try:
         run_worker(args.darwin_url, Path(args.key), Path(args.out), once=args.once, worker=args.worker,
                    poll_seconds=args.poll_seconds, seconds=args.seconds,
-                   test_packages=Path(args.test_packages) if args.test_packages else None)
+                   test_packages=Path(args.test_packages) if args.test_packages else None,
+                   rules=args.rules, shadow_rules=args.shadow_rules,
+                   baseline_cache=Path(args.baseline_cache) if args.baseline_cache else None)
     except WorkerError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 0
+
+
+def _rules_arguments(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--rules", choices=["classic", "release-diff"], default="classic",
+                   help="the rule set that decides: classic (every signal raises review) or release-diff (only what "
+                        "this release does that the previous version did not; see docs/QUARANTINE.md)")
+    p.add_argument("--shadow-rules", action="store_true",
+                   help="also decide under the other rule set and record it in outcome.json (never signed or posted)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1242,6 +1252,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--discard-home", action="store_true",
                    help="delete the sandbox home (installed packages) after the verdict is written")
     p.add_argument("--tsa", help="RFC 3161 TSA URL to timestamp the ledger head (writes timestamp.tsr)")
+    _rules_arguments(p)
     p.set_defaults(func=cmd_detonate)
 
     p = sub.add_parser("verify-verdict", help="verify a package verdict, its signature and optionally its ledger")
@@ -1266,6 +1277,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--test-packages", help="test mode, for a drill against a Darwin on this machine: run only the test "
                                            "subjects in this directory, served from the local test registry "
                                            "(e.g. tests/fixtures/quarantine)")
+    _rules_arguments(p)
+    p.add_argument("--baseline-cache", help="release-diff rules: the worker's store of previous versions' observed "
+                                            "signals (default: <out>/baseline-cache)")
     p.set_defaults(func=cmd_quarantine_worker)
 
     p = sub.add_parser("verify-seal", help="recompute a commitment after the reveal")
