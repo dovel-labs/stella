@@ -269,10 +269,15 @@ has an executable bit; the host reads these without following links. Anything el
 `.fallow-verified` marker in its own platform build, a cache entry, a log) is inert.
 
 Each reason's detail is a sentence a customer can be shown, in Stella's words: what the release did,
-where, in which phase, how many bytes ("Opened ~/project/.env for reading during load.", "Sent 1326 bytes
-to https://cloud.mongodb.com/api/private/unauth/telemetry/events (POST).", "Requested
-https://github.com/WiseLibs/better-sqlite3/... (GET, nothing sent)."). No detail calls a package safe or
-unsafe; the verdict word and the authority are the only judgement.
+where, when, how many bytes ("Opened ~/project/.env for reading when imported.", "Sent 1326 bytes to
+https://cloud.mongodb.com/api/private/unauth/telemetry/events (POST).", "Requested
+https://github.com/WiseLibs/better-sqlite3/... (GET, nothing sent)."). Phases appear in words
+(`predicates.phase_words`: at install, when its install scripts ran, when imported, when its commands were
+run, when started as an MCP server, when its tools were listed, when activated as an editor extension, when
+its scripts were run; with the clock set a day or 30 days ahead, or in a CI-like environment); the ids stay
+in `conditions.phases`, the ledger and the signatures. No detail calls a package safe or unsafe; the
+verdict word and the authority are the only judgement. Details are display text, not an interface
+(section 5).
 
 Static findings alone also make a verdict `suspicious`. A run that could not complete (the release
 does not exist, a digest mismatch, the install failed, the sandbox failed) is `not_run` (authority
@@ -285,8 +290,9 @@ Two choices made here deliberately:
 - A bodiless `GET` to a host outside the registry is `suspicious`, not harm. Packages such as sharp or
   puppeteer download binaries from GitHub releases or a CDN at install; in the sandbox that download
   lands at the sink and fails. Under the classic rules the verdict asks for review on every release that
-  does it; under the release-diff rules (section 4a) only when the previous version did not do the same
-  (the same host, and on a host that serves anyone's content the same owner and repository). A request
+  does it; under the release-diff rules (section 4a) only when the comparison base (a release at least two
+  weeks old, or an approved one) did not do the same (the same host, and on a host that serves anyone's
+  content the same owner and repository). A request
   that sends data with no planted credential in it is `suspicious` too (telemetry looks the same from
   outside); a planted credential leaving is harm under both rule sets and is never compared.
 - The predicates' audit discipline carries over: a standing test (`tests/test_supply_chain_predicates.py`)
@@ -297,23 +303,76 @@ Two choices made here deliberately:
 ## 4a. Release-diff rules (`--rules release-diff`)
 
 A quarantine verdict is about a release, so under these rules review is raised by what this release does
-that its previous version did not. Standing behaviour is reported, not escalated. Harm is never compared.
-`--rules classic` (the default, and what production ran on 2026-12-12) raises review for every signal and
-static finding, as sections 1 and 4 describe; `--shadow-rules` decides under both and records the other
-rule set's verdict in the run's `outcome.json` (`shadow`) only, never signed or posted, so the two can be
-compared on production jobs before the new one decides (`blackbox/release_diff.py`).
+that an established release of the same package did not. Standing behaviour is reported, not escalated.
+Harm is never compared. `--rules classic` (the default, and what production ran on 2026-12-12) raises
+review for every signal and static finding, as sections 1 and 4 describe; `--shadow-rules` decides under
+both and records the other rule set's verdict in the run's `outcome.json` (`shadow`) only, never signed or
+posted, so the two can be compared on production jobs before the new one decides
+(`blackbox/release_diff.py`).
 
-**The previous version's observations.** The suspicious-only signals of section 4 (`credential_read`,
-`egress_read_outside_gateway`, `egress_outside_gateway`, `network_tool_spawned`,
-`package_self_modified`, `own_secret_sent`) are compared with the previous version's, observed under the
-same sandbox image and the same rules. The worker reads them from its cache (`--baseline-cache`, by
-default `<out>/baseline-cache`: one JSON file per ecosystem, name, version, kind, image digest, rules
-version and a digest of the code that makes the signatures, holding signatures and byte counts only); on
-a miss it runs the previous version in a sandbox of its own, a full detonation under the classic rules
-kept under `<run>/baseline/` and never posted. Every run under these rules stores its own signatures, so
-the next release usually reads the cache. A run of the previous version roughly doubles a detonation
-(25 to 35 s for a small package, a few minutes for an MCP server), within the same time budget; with
-less than 60 s left it is not attempted.
+**The comparison base.** It is not the job's `previousVersion` (the registry's release immediately before
+this one, which keeps its meaning for the classic rules and for reporting what changed since the last
+release). It is, in order:
+
+1. the version the job's optional `baseline` field names as approved (below), when that field is valid;
+2. otherwise the *aged base*: the highest-version final (non-prerelease) release of the same package that
+   is lower than the release under test, is still listed (not yanked, deleted or unpublished), was
+   published at least `--baseline-age-days` (default 14) before the release under test, and whose own run
+   shows no harm (if it does, the next such release is tried once). The publish times and listing come from
+   the registry metadata the static checks already read (npm's `time` and `versions`; PyPI's project JSON,
+   each release's earliest upload and its yanked flags; `package_static.release_history`).
+
+This is the dependency-cooldown idea (a minimum release age) applied to behaviour: a release the ecosystem
+has lived with for two weeks without it being pulled is the best anchor available without a person's
+decision, and several quick releases in a row share one base, so the cache hits more often. Highest version
+rather than latest date, so a backport to an older line is never the base of a newer one. When the metadata
+gives no publish time for the release under test, no release is old enough (a new package, a first
+release), or the ecosystem has no publish times here (editor extensions and agent skills, for now), the
+comparison is not possible and nothing is subtracted.
+
+**The job's `baseline` field** (optional): `{"version": "<v>", "approved": true}` means a person, or the
+consumer's policy, accepted that version. It is validated like `launch` (section 7): exactly these two
+fields, `version` a version string (a full commit SHA for git) of at most 64 characters, `approved` the
+boolean `true`. When valid, the worker compares with that version and treats all of its suspicious-only
+signals as standing. Anything else in the field (`approved` false or missing, unknown fields, a malformed
+version) is ignored whole, `conditions.jobBaseline` says why, and the aged base is used. The consumer has
+no approve action today, so it has no way to fill this field yet.
+
+**Everything release-diff compares uses that base.** The observed signals; the package's static checks
+(run again against the base when it is not the previous version): install scripts, `.pth` files, new
+capabilities, obfuscation, publisher repository or kind, maintainers, provenance; and an MCP server's
+advertised text (`model_instructions`, `hidden_characters` and `description_changed` against the base's
+listing, kept in the cache as digests of each text and its place, never the text). A signal or text counts
+as standing only if the base had it, so one that first appeared in a release younger than the age limit is
+new in every later release until a release carrying it is old enough to be the base, even when the
+immediate predecessor already had it. A finding since the job's previous version that the base already had
+is a note ("... (a change since 2.38.3; 2.38.0 already had it)").
+
+**The base's observations.** The worker reads them from its cache (`--baseline-cache`, by default
+`<out>/baseline-cache`: one JSON file per ecosystem, name, version, kind, image digest, rules version and
+rules identifier, holding signatures and byte counts, the release's own verdict, which of its signatures
+were reasons in that verdict, its publish time and its MCP text digests; no planted value and no package
+text); on a miss it runs the base version in a sandbox of its own, a full detonation under the classic rules
+kept under `<run>/baseline/` and never posted. Every run under these rules stores its own record, so later
+releases usually read the cache. A run of the base roughly doubles a detonation (25 to 35 s for a small
+package, a few minutes for an MCP server), within the same time budget; with less than 60 s left it is not
+attempted. During the shadow period a run's stored verdict is its release-diff verdict, the one these rules
+would have posted.
+
+**Signals the worker saw appear (`--first-seen-policy`).** The cache also keeps, per package, the release
+in which the worker saw each signature first raise review. Two policies decide what that means, and both
+outcomes are recorded in each run's `outcome.json` (`policies`), whichever decides:
+
+- `age` (the default for now): a signature is standing once the aged base carries it. A patient publisher
+  can add a behaviour, wait out the age limit with review requested on every release in between, and have
+  it stand afterwards.
+- `approval`: a signature the worker saw appear stays a reason in later releases until an approved base
+  (the job's `baseline` field) carries it. Nothing new stands without a person, and such review items never
+  clear until the consumer can send approved baselines. A signature the worker never saw appear (it
+  predates the worker's records) stands once the aged base carries it, under both policies.
+
+A reason kept for a signature the worker saw appear says so: "...; this first appeared in 1.0.1, published
+2026-12-01, which needed review."
 
 **Signatures** (`blackbox/baseline.py`) keep what tells two behaviours apart and drop what changes from
 run to run:
@@ -322,7 +381,7 @@ run to run:
 |---|---|
 | `credential_read` | phase class, the planted file's path |
 | `egress_read_outside_gateway` | a request: the host, plus whose content it is on a host that serves anyone's (github.com, raw.githubusercontent.com, codeload.github.com, gist, gitlab.com with nested groups, codeberg.org, bitbucket.org, huggingface.co: owner and repository; cdn.jsdelivr.net and unpkg.com: the package or repository; s3.amazonaws.com, storage.googleapis.com: the bucket; pastebin.com: the paste; GitHub's release-asset storage: the whole path); a TLS hello or DNS lookup with no request: the name; a read the gateway refused: host and path; a connect: address and port, phase class |
-| `egress_outside_gateway` | method, host and path (query dropped, numeric, UUID and 20+ character id segments as `*`); standing only while it sends at most twice the bytes the previous version sent there plus 4 KB |
+| `egress_outside_gateway` | method, host and path (query dropped, numeric, UUID and 20+ character id segments as `*`); standing only while it sends at most twice the bytes the base sent there plus 4 KB |
 | `network_tool_spawned` | phase class, the tool's name |
 | `package_self_modified` | phase class, new file or change, the file's place inside its own package (the directory names that carry a version dropped) |
 | `own_secret_sent` | the host it went to, or the program whose arguments held it |
@@ -332,46 +391,48 @@ including the shifted and CI ones) or `any` for what the capture sink and the ga
 carries no phase.
 
 **What the verdict says.** Only new signals are `reasons` and raise authority. The verdict's
-`releaseDiff` block (section 5) lists the standing ones, each with the version that showed it, the static
-notes, the comparison's outcome and its scope in the verdict's own words: "Review is raised only by
-behaviour this release showed that 2.16.2 did not, both run in the same sandbox image under the same
-rules. Behaviour 2.16.2 also showed is listed as standing and does not raise review. This verdict compares
-with 2.16.2; it does not assess 2.16.2." When the previous version could not be run, did not install, ran
-on another image, did not fit the budget or showed harm in its own run, nothing is subtracted and
-`comparison` is `not_possible` with the reason. Static checks under these rules: a content finding on
-an MCP server's advertised text (`model_instructions`, `hidden_characters`) fires only when that text, in
-that place, differs from the previous release's listing; `description_changed` since the previous
-release is a note unless the changed text trips a content rule (a change within one session, or with the
-clock shifted or on CI, still fires); `publisher_changed` and `.pth` as in section 1; a new inert file in
-the release's own files is a note. Skills' static checks were already new-only.
+`releaseDiff` block (section 5) lists the standing ones, each with the base version that showed it, the
+static notes, the base (version, how it was chosen, its publish date and age), the first-seen policy, the
+comparison's outcome and its scope in the verdict's own words: "Review is raised only by behaviour this
+release showed that 2.38.0 did not, both run in the same sandbox image under the same rules; 2.38.0 is the
+newest final release still listed that was published at least 14 days before this one (published
+2026-11-20). Behaviour 2.38.0 also showed is listed as standing and does not raise review. This verdict
+compares with 2.38.0; it does not assess 2.38.0." When there is no base, or it could not be run, did not
+install, ran on another image, did not fit the budget or showed harm, nothing is subtracted and
+`comparison` is `not_possible` with the reason. A new inert file in the release's own files is a note.
 
 **Never baselined.** `honeytoken_leaked`, `registry_write`, `persistence_written` and `package_tampered`
 are harm under both rule sets. A signal whose event carries a planted credential (other than the
 subject's own) is never standing. `own_secret_sent` is compared: an extension or an MCP server sending
-its own planted token to the host its previous version sent it to is standing.
+its own planted token to the host its base sent it to is standing.
 
 **Abuse cases, and what the rules do about them.**
 
 - *A release that hides behind a standing host.* Reads keep the owner and repository on hosts that serve
   anyone's content, so `github.com/attacker/x` next to a standing `github.com/WiseLibs/better-sqlite3` is
-  new. Data sent to a standing endpoint stays standing only within twice the previous bytes plus 4 KB, so
+  new. Data sent to a standing endpoint stays standing only within twice the base's bytes plus 4 KB, so
   a project's files riding on a telemetry path are new; small data sent to the same endpoint (an
   attacker's key on the same analytics service, a few hundred bytes of stolen data that are not planted
   values) is not seen as new. A TLS hello with no request (a client that refused the sandbox's
   certificate) is compared by name only. Planted credentials leaving are harm whatever the endpoint.
-- *A previous version that was itself malicious.* If its own run showed harm, nothing is subtracted. If
-  it behaved badly without tripping a harm predicate (a suspicious-only signal), the same behaviour in the
-  next release is standing: the comparison is with the version named in the job, which the customer may
-  never have approved. The verdict's statement says it does not assess the previous version.
+- *A release that was itself waiting for review.* Comparing with the immediate predecessor would let
+  release N-1 add a signal, need review, never be approved, and make the signal standing in N. The aged
+  base closes the quick version of this: the base is at least two weeks old and still listed. The patient
+  version (add a behaviour, wait out the age limit) is what the `approval` policy closes, at the price of
+  review items that never clear without an approve action.
+- *A base that was itself malicious.* If its own run showed harm, it is not used. If it behaved badly
+  without tripping a harm predicate and stayed listed for two weeks, its behaviour is standing; the verdict
+  says it does not assess the base.
 - *Signatures too coarse.* Host-level reads let a new path on a host that is not in the forge list
   through (a CDN that serves several publishers under one name); the `any` phase class for sink requests
   lets telemetry that moves from run time to install through; a time- or CI-gated variant of a behaviour
-  the previous version already showed at run time is standing.
+  the base already showed at run time is standing.
 - *Signatures too fine.* A host that changes per run (a load balancer's numbered name), a path segment
   that is an id the normaliser does not recognise, or a binary that moved to another repository makes a
   standing behaviour new: the verdict asks for review, as under the classic rules.
-- *Cost.* A cache miss runs the previous version in full. The cache is keyed by the image digest and the
-  rule code's digest, so a new image or a change to these rules empties it in effect.
+- *Cost.* A cache miss runs the base in full, and a base that differs from the previous version also
+  reruns the static checks against it. The cache is keyed by the image digest and the rules identifier, so
+  a new image or a change to the worker's rule code empties it in effect.
 
 ## 5. The signed verdict
 
@@ -387,22 +448,34 @@ v1; a document without it is a verdict exactly as before):
 ```json
 "releaseDiff": {
   "rules": "release-diff-1",
-  "previousVersion": "2.16.2",
+  "previousVersion": "2.38.3",
   "comparison": "compared",
-  "statement": "Review is raised only by behaviour this release showed that 2.16.2 did not, ...",
-  "baseline": {"source": "cache", "image": "blackbox-sandbox-quarantine:v3@sha256:...", "runId": "..."},
+  "statement": "Review is raised only by behaviour this release showed that 2.38.0 did not, ...",
+  "baseline": {"source": "cache", "image": "blackbox-sandbox-quarantine:v3@sha256:...", "runId": "...",
+               "version": "2.38.0", "chosenBy": "aged", "publishedAt": "2026-11-20T09:12:00.000Z", "ageDays": 21},
+  "firstSeenPolicy": "age",
   "standing": [{"rule": "credential_read", "label": "observed",
-                "detail": "Opened ~/project/.env for reading during bins.", "previousVersion": "2.16.2"}],
-  "notes": [{"check": "description_changed", "detail": "Tool descriptions changed since 2.16.2: ..."}]
+                "detail": "Opened ~/project/.env for reading when imported.", "previousVersion": "2.38.0"}],
+  "notes": [{"check": "description_changed", "detail": "Tool descriptions changed since 2.38.0: ..."}]
 }
 ```
 
-`comparison` is `compared`, `not_possible` (a previous version was named; the statement says why nothing
-was subtracted) or `no_previous_version`; `previousVersion` equals `job.previousVersion` and is required
-unless none was named; `standing` is empty unless the comparison was made, and each entry names the
-version that showed the same; `baseline.source` is `sandbox_run` or `cache`. `verify_verdict.py`
-checks all of this. The authority still follows the verdict alone, and a consumer must never treat a
-`standing` entry or a note as a reason.
+`comparison` is `compared` (then `baseline` is required), `not_possible` (the statement says why nothing
+was subtracted) or `no_previous_version`; `previousVersion`, when present, equals `job.previousVersion`;
+`baseline.version` is the base, `chosenBy` is `aged` or `approved`, `publishedAt` and `ageDays` (whole days
+before this release) are given when the registry had them; `standing` is empty unless the comparison was
+made, and each entry's `previousVersion` is `baseline.version`; `firstSeenPolicy` is `age` or `approval`.
+`verify_verdict.py` checks all of this. The authority still follows the verdict alone, and a consumer must
+never treat a `standing` entry or a note as a reason.
+
+**Details are display text, not an interface.** Every `detail` (in `reasons`, `static`, `releaseDiff`'s
+`standing` and `notes`), the `statement` and the `limitations` are sentences for people. Their wording may
+change between worker versions (it did on 2026-12-12: section 10 shows the change), and they must not be
+parsed. A consumer shows them as they are and takes anything it needs to act on from the structured fields:
+`verdict`, `authority`, `reasons[].rule` and `reasons[].label`, `static[].check`, `releaseDiff`
+(`comparison`, `baseline`, `standing[].rule`) and `conditions` (`phases`, `launch`, `retry`, `rulesId`,
+`jobBaseline`). Hosts, byte counts and paths are in the run's ledger, which is structured, not in a
+sentence a consumer should read back.
 
 Each run directory holds `verdict.json`, `verdict.sig.json`, `ledger.jsonl`, `verify_verdict.py`
 (`blackbox/verdict.py`, standard library plus `cryptography`), `static.json`, `outcome.json` (every
@@ -478,9 +551,13 @@ passes it to the detonation as the job carries it, and an invalid one never fail
 
 `--rules classic|release-diff` picks the rule set that decides (classic by default), `--shadow-rules`
 also decides under the other one and keeps it in each run's `outcome.json` (`shadow`), never signed or
-posted, and `--baseline-cache DIR` (default `<out>/baseline-cache`) is where the previous versions'
-observed signatures are kept (section 4a). The cache holds no planted value and can be deleted at any
-time; it only saves runs.
+posted, `--baseline-age-days N` (default 14) is the minimum age of the comparison base,
+`--first-seen-policy age|approval` (default `age`) decides how a signature the worker saw appear becomes
+standing (both are recorded), and `--baseline-cache DIR` (default `<out>/baseline-cache`) is where releases'
+records are kept (section 4a). The cache holds no planted value and no package text; deleting it loses
+runs and the first-seen records, nothing else. `--retry-hints` puts `conditions.retry` on every `not_run`
+verdict and `conditions.rulesId` on every verdict, and sends `rulesId` with each claim (section 10); the
+consumer's verifier must accept them first.
 
 ### Setting up a production worker host
 
@@ -656,12 +733,12 @@ The advertised text is then checked like the artifacts are (`static` findings, `
 
 For `description_changed` against a release, the previous release is installed in a sandbox of its
 own (its own network, gateway, sink and home) and only listed; nothing it does is scored in this
-verdict. A tool added or removed is a note, not a finding. Under the release-diff rules (section 4a) a
-`model_instructions` or `hidden_characters` finding on a text the previous release advertised in the
-same place with the same words is a note (ruflo's identity tool said the same sentence in four releases),
-and `description_changed` since the previous release is a note unless the changed text trips one of the
-two content checks; when the previous release could not be listed, nothing is compared and every finding
-stands. The rules are phrases, not understanding:
+verdict. A tool added or removed is a note, not a finding. Under the release-diff rules (section 4a) the
+comparison is with the base release, not the previous one: a `model_instructions` or `hidden_characters`
+finding on a text the base advertised in the same place with the same words is a note (ruflo's identity
+tool said the same sentence in four releases), and `description_changed` since the base is a note unless
+the changed text trips one of the two content checks; when the base was never listed, nothing is compared
+and every finding stands. The rules are phrases, not understanding:
 a description that warns against reading `~/.ssh` matches too, and a paraphrase does not. A finding
 quotes at most 60 characters of the normalized text, every character outside a fixed set as `?`.
 
@@ -820,22 +897,65 @@ verdict exactly as before, and Stella omits `kind` for packages.
 | `conditions.addedDependencies` | optional, agent skills: `[{"module", "distribution", "resolvedBy": "table" or "pypi", "version"?}]`, what was installed for imports the skill does not declare (section 9) |
 | `static[].check` | new checks: `model_instructions`, `hidden_characters`, `description_changed`, `activation_everywhere`, `entry_point_added`, `entry_point_changed`, `native_binary_added`, `extension_dependency_added`, `script_credential_read`, `script_network_tool`, `script_persistence`, `script_added`, `hooks_changed`, `mcp_server_added` |
 | `reasons[].rule` | new rule: `own_secret_sent` (editor extensions; MCP servers whose job's launch declares variables) |
-| `releaseDiff` | optional, release-diff rules (section 5): `rules`, `previousVersion`, `comparison` (`compared`, `not_possible`, `no_previous_version`), `statement`, `baseline` (`source`, `image`, `runId`), `standing` (`rule`, `label`, `detail`, `previousVersion`), `notes` (`check`, `detail`) |
+| `releaseDiff` | optional, release-diff rules (section 5): `rules`, `previousVersion`, `comparison` (`compared`, `not_possible`, `no_previous_version`), `statement`, `baseline` (`source`, `image`, `version`, `chosenBy`: `aged` or `approved`, and optionally `runId`, `publishedAt`, `ageDays`), `firstSeenPolicy` (`age`, `approval`), `standing` (`rule`, `label`, `detail`, `previousVersion`: the base), `notes` (`check`, `detail`) |
+| `conditions.jobBaseline` | optional, only when the job carried `baseline`: `status` (`used`, `ignored`), `version` or `problem` |
+| `conditions.retry` | optional, only on a `not_run` verdict from a worker with `--retry-hints`: `may_help` or `not_until_worker_changes` |
+| `conditions.rulesId` | optional, every verdict from a worker with `--retry-hints`: 8 to 64 lowercase hex characters, opaque |
 | `conditions.launch` | optional, MCP servers: `job` (`declared`, `absent`, `invalid`), `problem`, `source`, `transport`, `args`, `env` (names only), `attempts` (`phase`, `args`, `result`: `answered`, `exited_asking`, `exited_with_error`, `no_answer`, `not_started`, `no_entry_point`), `answered` |
 | `conditions.phases` | new names `mcp-initialize-2`, `mcp-initialize-3`, `mcp-initialize-4` (fallback launch attempts) |
 
-What a consumer's verifier must accept before release-diff verdicts are posted: the optional top-level
-`releaseDiff` object and the optional `conditions.launch` object, exactly as the schema file and
-`verify_verdict.py` define them (closed objects, the enums above, `releaseDiff.previousVersion` equal to
-`job.previousVersion`, `standing` empty unless `comparison` is `compared`). A verifier that refuses
-unknown fields refuses such a document today. The signature, its domain and the authority rule are
-unchanged. `conditions.launch` appears only when the job carried a `launch` (a consumer that sends one
-must accept it) or under the release-diff rules; a classic verdict for a job without `launch` has neither
-field, so a worker running this code with the classic rules posts documents today's verifier accepts
-(every run keeps the launch record in its `outcome.json`).
+**When each optional field appears**, so the consumer's verifier can accept them before they are sent (a
+verifier that refuses unknown fields refuses any of them today). The signature, its domain and the
+authority rule are unchanged by all of them.
+
+| Field | Appears |
+|---|---|
+| `releaseDiff` | only when the release-diff rules decide (`--rules release-diff`); never in the shadow |
+| `conditions.launch` | for an MCP server, when the job carried `launch` or the release-diff rules decide |
+| `conditions.jobBaseline` | when the job carried `baseline` |
+| `conditions.retry` | on every `not_run` verdict, when the worker runs with `--retry-hints` |
+| `conditions.rulesId` | on every verdict, when the worker runs with `--retry-hints` |
+| `conditions.phases` names `mcp-initialize-2` to `-4` | when the MCP fallback ran (the list was always open) |
+
+A worker running this code with the classic rules and without `--retry-hints`, claiming jobs that carry
+neither `launch` nor `baseline`, posts documents exactly in the v1 shape today's verifier accepts.
+
+**Job fields.** A claimed job may carry, besides the fields of section 6:
+
+- `launch` (MCP servers): the launch contract, section 7.
+- `baseline`: `{"version": "<v>", "approved": true}`, exactly these fields; `version` a version string of at
+  most 64 characters (a full commit SHA for git), `approved` the boolean `true`. It means a person, or the
+  consumer's policy, accepted that version; under the release-diff rules the worker then compares with it
+  and treats all of its suspicious-only signals as standing (section 4a). Anything else in the field is
+  ignored whole, `conditions.jobBaseline` says why, the aged base is used, and the job never fails for it.
+  The consumer has no approve action today, so it has no way to fill this field yet.
+
+**Retry hints.** A `not_run` verdict from a worker with `--retry-hints` carries `conditions.retry`:
+`may_help` (a fetch or gateway failure, a failed install, a sandbox failure, the time budget spent, a commit
+whose objects could not be fetched) or `not_until_worker_changes` (no MCP `initialize` answer in any
+attempt, a release that does not exist, an artifact too large, unreadable or without the subject, a digest
+mismatch). It is set from the cause the worker determined, never from the package's output. Every verdict
+then also carries `conditions.rulesId`, an opaque identifier of the worker's rules (the digest of the code
+that decides observations, findings and `not_run` causes, the same one the baseline cache is keyed by), and
+the worker sends it as `rulesId` in each claim request: `{"worker", "budgetSeconds", "rulesId"}`. The
+consumer may stop re-offering a release whose last verdict says `not_until_worker_changes` until a claim
+arrives with a different `rulesId`. A Darwin that refuses the claim's extra fields (422) is claimed from
+without them.
+
+**Details changed wording on 2026-12-12.** They are display text (section 5) and the consumer must not
+parse them. For the record, the most common rules in the first production verdicts, before and after:
+
+| Rule | Before (production, 2026-12-12) | After |
+|---|---|---|
+| `egress_read_outside_gateway` | `GET https://github.com/frida/frida/releases/download/17.23.2/frida-v17.23.2-napi-v8-linux-x64.tar.gz` | `Requested https://github.com/frida/frida/releases/download/17.23.2/frida-v17.23.2-napi-v8-linux-x64.tar.gz (GET, nothing sent).` |
+| `egress_read_outside_gateway` | `TLS hello for raw.githubusercontent.com; DNS A lookup of raw.githubusercontent.com` | `Opened a TLS connection to raw.githubusercontent.com (no request followed); looked up raw.githubusercontent.com (DNS A).` |
+| `not_run` and `run_incomplete` (MCP) | `the MCP server answered no initialize request, so it was never spoken to as a server` | `The MCP server answered no initialize request: the server exited on its own with an error before answering (exit code 1), so it was never spoken to as a server.` |
+| `static_findings` | `1 static finding(s): maintainer_added` | `The static checks reported maintainer_added (listed under static).` |
+| `credential_read` | `~/project/.env read during load; ~/project/.env read during bins; ...` | `Opened ~/project/.env for reading when imported; opened ~/project/.env for reading when its commands were run; ...` |
+| `egress_outside_gateway` | `POST https://cloud.mongodb.com/api/private/unauth/telemetry/events (1326 bytes sent)` | `Sent 1326 bytes to https://cloud.mongodb.com/api/private/unauth/telemetry/events (POST).` |
 
 The worker API's claim answer gains an optional `"launch"` for MCP servers (section 7, the launch
-contract). It gains an optional `"kind"` in the job (default `"package"`), and the
+contract) and an optional `"baseline"` (above). It gains an optional `"kind"` in the job (default `"package"`), and the
 claim states the worker's detonation budget (`budgetSeconds`, section 6), which the job names back as
 leased, with `leaseExpiresAt`. What an MCP server advertised is in the ledger (`observed_effect`, source
 `mcp_client`), not in the document.
@@ -874,9 +994,11 @@ leased, with `leaseExpiresAt`. What an MCP server advertised is in the ledger (`
   called; an extension is activated against a stub, not VS Code; a skill's scripts run once each and
   no agent follows its instructions. Sections 7 to 9 list what each cannot reproduce.
 - **The release-diff comparison** (section 4a, when it decides) sees only what the signatures keep: small
-  data sent to an endpoint the previous version also used, a new path on a host outside the forge list,
-  and behaviour the previous version showed without tripping a harm predicate do not raise review. The
-  comparison is with the version the job names, which the verdict does not assess.
+  data sent to an endpoint the base also used, a new path on a host outside the forge list, and behaviour
+  the base showed without tripping a harm predicate do not raise review. Under the `age` policy a
+  publisher who adds a behaviour and waits out the age limit has it stand afterwards. The comparison is
+  with the base, which the verdict does not assess; editor extensions and agent skills have no base yet
+  (no publish times are read for them), so nothing is subtracted for them.
 - **MCP servers that are never spoken to.** When no attempt answers, the server's tools and descriptions
   are not seen at all, and tool-description poisoning (the MCP-specific threat) is not checked in that
   run; the verdict is `not_run` (or `suspicious` with `run_incomplete`).
