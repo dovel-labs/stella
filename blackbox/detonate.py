@@ -2138,7 +2138,9 @@ def _mcp_findings(mcp: dict[str, Any], static, notes: list[str], previous: str |
     if prev_adv is not None:
         mcp["ledger"].append({"source": "mcp_client_previous_release", "version": esc(previous),
                               "advertised": mcp_static.summary(prev_adv)})
-    static.findings += mcp_static.findings(current, prev_adv, previous)
+    # the release-diff rules' notes go to static.demoted; under the classic rules they are findings again
+    # (release_diff.split_static), so one listing serves both rule sets
+    static.findings += mcp_static.findings(current, prev_adv, previous, static.demoted)
     variants = mcp.get("variants") or {}
     static.findings += mcp_static.variant_findings(current, {MCP_VARIANTS[p]: adv for p, adv in variants.items()})
     notes += mcp_static.change_notes(current, prev_adv, previous)

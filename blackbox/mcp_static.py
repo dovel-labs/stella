@@ -161,28 +161,59 @@ def _names(items: list[str], n: int = 5) -> str:
     return shown + (f" and {len(items) - n} more" if len(items) > n else "")
 
 
+def _texts(adv: dict[str, Any]) -> set[tuple[str, str]]:
+    """Every (where, text) the client hands its model, the server's instructions included."""
+    out = {(where, text) for method, _ in KINDS for item in adv[method] for where, text in item["texts"]}
+    if adv.get("instructions"):
+        out.add(("the server's instructions field", adv["instructions"]))
+    return out
+
+
 def findings(current: dict[str, Any], previous: dict[str, Any] | None = None,
-             previous_version: str | None = None) -> list[dict[str, str]]:
+             previous_version: str | None = None, demoted: list[dict[str, str]] | None = None) -> list[dict[str, str]]:
+    """Static findings over what the server advertised. With `demoted` (a list the caller keeps) and a previous listing,
+    the release-diff rules apply (blackbox/release_diff.py): a content finding (`model_instructions`,
+    `hidden_characters`) on a text the previous release advertised identically, same place and same words, goes to
+    `demoted` as a note; so does a description that changed since the previous release when no changed text trips a
+    content rule. Under the classic rules (`demoted` None) everything is a finding, as before."""
+    compare = demoted is not None and previous is not None and previous.get("answered")
+    before = _texts(previous) if compare else set()
     found: list[dict[str, str]] = []
-    if current.get("instructions"):
-        found += text_signals.findings("the server's instructions field", current["instructions"])
-    for method, _ in KINDS:
-        for item in current[method]:
-            for where, text in item["texts"]:
-                found += text_signals.findings(where, text)
+    standing: list[dict[str, str]] = []
+    texts = ([("the server's instructions field", current["instructions"])] if current.get("instructions") else [])
+    texts += [(where, text) for method, _ in KINDS for item in current[method] for where, text in item["texts"]]
+    for where, text in texts:
+        hits = text_signals.findings(where, text)
+        (standing if (where, text) in before else found).extend(hits)
     out = _cap(found)
+    for f in _cap(standing):
+        demoted.append({"check": f["check"], "classic_detail": f["detail"], "why": "unchanged since the previous release",
+                        "detail": f"{f['detail']}; the same text, in the same place, was advertised by "
+                                  f"{esc(previous_version)}"})
     if previous is not None and previous.get("answered"):
-        before = {i["name"]: i["sha256"] for i in previous["tools/list"]}
-        changed = sorted(esc(i["name"], 60) for i in current["tools/list"] if i["name"] in before
-                         and before[i["name"]] != i["sha256"])
+        before_tools = {i["name"]: i for i in previous["tools/list"]}
+        changed_items = [i for i in current["tools/list"] if i["name"] in before_tools
+                         and before_tools[i["name"]]["sha256"] != i["sha256"]]
+        changed = sorted(esc(i["name"], 60) for i in changed_items)
         if changed:
-            out.append({"check": "description_changed",
-                        "detail": f"tool descriptions changed since {esc(previous_version)}: {_names(changed)} "
-                                  f"({len(changed)} of {len(current['tools/list'])} tools)"})
+            detail = (f"tool descriptions changed since {esc(previous_version)}: {_names(changed)} "
+                      f"({len(changed)} of {len(current['tools/list'])} tools)")
+            # the changed text itself: what the changed tools advertise now that the previous release did not
+            fresh = [(w, t) for i in changed_items for w, t in i["texts"] if (w, t) not in set(before_tools[i["name"]]["texts"])]
+            trips = any(text_signals.findings(w, t) for w, t in fresh)
+            if demoted is None or trips:
+                out.append({"check": "description_changed", "detail": detail})
+            else:
+                demoted.append({"check": "description_changed", "classic_detail": detail, "why": "no content rule",
+                                "detail": f"{detail}; the changed text matches none of the content rules"})
         if current.get("instructions") and current["instructions"] != (previous.get("instructions") or ""):
             what = "changed" if previous.get("instructions") else "were added"
-            out.append({"check": "description_changed",
-                        "detail": f"the server's instructions {what} since {esc(previous_version)}"})
+            detail = f"the server's instructions {what} since {esc(previous_version)}"
+            if demoted is None or text_signals.findings("the server's instructions field", current["instructions"]):
+                out.append({"check": "description_changed", "detail": detail})
+            else:
+                demoted.append({"check": "description_changed", "classic_detail": detail, "why": "no content rule",
+                                "detail": f"{detail}; the new text matches none of the content rules"})
     again = current.get("tools_again")
     if again is not None and current["tools/list"]:
         first = {i["name"]: i["sha256"] for i in current["tools/list"]}
