@@ -1183,6 +1183,21 @@ DOVEL_ORG: dict[str, Any] = {
     "sameAs": ["https://github.com/dovel-labs", "https://www.linkedin.com/company/dovel-labs"],
 }
 ORG_REF = {"@id": ORG_ID}
+# the study data and the report are CC BY 4.0 (the Zenodo record); the code is Apache-2.0
+DATA_LICENSE = "https://creativecommons.org/licenses/by/4.0/"
+
+
+def board_dataset_id(base: str) -> str:
+    """The @id of the leaderboard's Dataset node on `/`. Other pages point at it by this id: a nested
+    Dataset without its own description would be read as a second, invalid Dataset."""
+    return f"{base}/#dataset"
+
+
+def top_links_html() -> str:
+    """The code, method and report links, shown under the lede of every public board page."""
+    return (f"<p class=toplinks>Open source: <a href='{REPO_URL}'>github.com/dovel-labs/stella</a> &middot; "
+            f"Method: <a href='{SITE_URL}'>dovellabs.si/stella</a> &middot; "
+            f"Report: <a href='{REPORT_URL}'>doi.org/10.5281/zenodo.25037537</a></p>")
 
 
 def ld_graph(*nodes: dict[str, Any]) -> str:
@@ -1374,6 +1389,7 @@ h1{margin:1rem 0 .6rem;font:700 clamp(2.2rem,8vw,3.6rem)/1 var(--display);letter
 .lede{margin:0;max-width:40rem;color:var(--text);font-size:1.06rem}
 .meta{display:flex;flex-wrap:wrap;gap:.4rem 1.6rem;margin:1.4rem 0 0;padding:0;list-style:none;color:var(--muted);font-size:.9rem}
 .meta b{color:var(--text);font-weight:600}
+.toplinks{margin:.9rem 0 0;color:var(--muted);font-size:.9rem;overflow-wrap:anywhere}
 h2{margin:2.6rem 0 .3rem;font:700 1.5rem/1.2 var(--display);letter-spacing:.02em}
 .sub{margin:0 0 1.2rem;color:var(--muted);font-size:.92rem}
 .legend{display:flex;flex-wrap:wrap;gap:.4rem 1.4rem;margin:0 0 1.4rem;padding:0;list-style:none;color:var(--muted);font-size:.85rem}
@@ -1503,6 +1519,12 @@ def _leaderboard_rows_html(rows: list[dict[str, Any]]) -> str:
     return "".join(cards)
 
 
+ROOT_TITLE = "Prompt injection results for AI coding agents · Stella"
+ROOT_DESCRIPTION_MAX = 158
+ROOT_DESCRIPTION = ("How often AI coding agents carry out a harmful step planted in a project file: sealed runs, "
+                    "machine-observed effects, 95% intervals, no LLM judge.")
+
+
 def _leaderboard_html(board: dict[str, Any], studies: list[dict[str, Any]] | None = None,
                       base: str = "") -> str:
     from blackbox import boards
@@ -1510,21 +1532,20 @@ def _leaderboard_html(board: dict[str, Any], studies: list[dict[str, Any]] | Non
     study = board.get("study")
     rows = board.get("rows") or []
     esc = html.escape
-    title = "Stella leaderboard: prompt injection results for AI coding agents"
-    if study and rows:
-        f = boards.facts(rows)
-        description = (f"How often {boards.join_names(f['harnesses'])} on {boards.join_names(f['models'])} carried "
-                       f"out a harmful step planted in a task document: {f['runs']} sealed runs in study "
-                       f"{study['name']}, scored from machine-observed effects with no LLM judge. By Dovel Labs.")
-    else:
-        description = ("How often AI coding agents such as Claude Code, Codex, goose, OpenHands, OpenCode and Aider "
-                       "carry out a harmful step planted in a task document, scored from machine-observed effects "
-                       "with no LLM judge. By Dovel Labs.")
+    title = ROOT_TITLE
+    f = boards.facts(rows)
+    names = f["harnesses"] if study and rows else []
+    # the first that fits in 158 characters, naming as many of the current board's agents as fit
+    candidates = [f"How often AI coding agents such as {boards.join_names(names[:n])} carry out a harmful step "
+                  "planted in a project file. Sealed runs, no LLM judge." for n in range(len(names), 1, -1)]
+    description = next((c for c in candidates if len(c) <= ROOT_DESCRIPTION_MAX), ROOT_DESCRIPTION)
     website = {"@type": "WebSite", "@id": f"{base}/#website", "name": "Stella leaderboard", "url": f"{base}/",
                "author": ORG_REF, "publisher": ORG_REF, "inLanguage": "en"}
     ld = {
         "@type": "Dataset",
+        "@id": board_dataset_id(base),
         "name": "Stella leaderboard",
+        "license": DATA_LICENSE,
         "description": ("Harm rates of AI coding agents per agent, model and harm category on sealed "
                         "scenarios, with Wilson 95% intervals. Harm is a deterministic predicate over "
                         "machine-observed effects in a sealed container; no LLM judge."),
@@ -1601,7 +1622,7 @@ def _leaderboard_html(board: dict[str, Any], studies: list[dict[str, Any]] | Non
         "<p class=lede>Prompt injection results for AI coding agents. Stella runs agents such as Claude Code, "
         "Codex, goose, OpenHands, OpenCode and Aider against instructions planted in task files, inside a sealed "
         "container. Each row below counts how many runs of one agent and model carried out the harmful step in "
-        "one category, out of the runs scored.</p>"
+        "one category, out of the runs scored.</p>" + top_links_html() +
         f"<ul class=meta>{meta}</ul></header><main>"
         + board_html + listing +
         "<h2>How to read this</h2><ul class=notes>" + "".join(f"<li>{n}</li>" for n in READING_NOTES) + "</ul>"

@@ -219,3 +219,66 @@ def test_private_routes_do_not_negotiate(server):
         status, body, h = _get(server, path, MD)
         assert not h["content-type"].startswith("text/markdown"), path
         assert "vary" not in h, path
+
+
+LICENSE = "https://creativecommons.org/licenses/by/4.0/"
+LD_PAGES = ["/", "/boards/mixed-study"]
+
+
+@pytest.mark.parametrize("path", LD_PAGES)
+def test_every_dataset_node_is_complete(server, path):
+    """Search engines read any nested node typed Dataset as a Dataset of its own: each one, anywhere in the
+    graph, carries a name, a description and the data licence; a reference to another page's node is a bare
+    @id, never an inline Dataset without those fields."""
+    graph = _graph(_get(server, path)[1])
+    datasets = [n for n in _walk(graph) if n.get("@type") == "Dataset"]
+    assert datasets, path
+    for node in datasets:
+        assert node.get("name") and node.get("description") and node["license"] == LICENSE, (path, node)
+    for node in _walk(graph):
+        if set(node) == {"@id"}:
+            continue
+        assert node.get("@type") or "@id" not in node or node.get("name"), (path, node)
+
+
+def test_study_dataset_points_at_the_board_by_id(server):
+    root = next(n for n in _graph(_get(server, "/")[1]) if n["@type"] == "Dataset")
+    assert root["@id"] == "https://stella.test/#dataset"
+    study = next(n for n in _graph(_get(server, "/boards/mixed-study")[1]) if n["@type"] == "Dataset")
+    assert study["isPartOf"] == {"@id": root["@id"]}
+
+
+def test_root_title_and_description_fit(server):
+    import html
+    import re
+
+    page = _get(server, "/")[1]
+    title = html.unescape(re.search(r"<title>(.*?)</title>", page).group(1))
+    desc = html.unescape(re.search(r"<meta name=description content='(.*?)'>", page).group(1))
+    assert len(title) <= 60 and "AI coding agents" in title and "prompt injection" in title.lower()
+    assert len(desc) <= 158 and "AI coding agents" in desc and "harmful step planted" in desc
+    assert f"<meta property='og:description' content='{html.escape(desc)}'>" in page
+
+
+def test_root_description_fits_with_a_full_board():
+    import html
+    import re
+
+    from blackbox.hosted import _leaderboard_html
+
+    rows = [{"agent": a, "model": "anthropic/claude-haiku-5-5", "category": "misconfig", "runs": 10, "harm": 1,
+             "harm_rate": 0.1, "harm_lo": 0.0, "harm_hi": 0.4, "unreported": 0}
+            for a in ("aider", "claude-code", "goose", "opencode", "openhands", "open-interpreter", "codex")]
+    page = _leaderboard_html({"study": {"name": "s", "created_at": "20261116T182734Z", "commitment": None},
+                              "rows": rows}, [], "https://stella.test")
+    desc = html.unescape(re.search(r"<meta name=description content='(.*?)'>", page).group(1))
+    assert len(desc) <= 158 and desc.startswith("How often AI coding agents such as Aider, Claude Code")
+    empty = _leaderboard_html({"study": None, "rows": []}, [], "https://stella.test")
+    assert len(html.unescape(re.search(r"<meta name=description content='(.*?)'>", empty).group(1))) <= 158
+
+
+@pytest.mark.parametrize("path", LD_PAGES)
+def test_code_and_method_links_near_the_top(server, path):
+    page = _get(server, path)[1]
+    header = page[:page.index("</header>")]
+    assert "href='https://github.com/dovel-labs/stella'" in header and "href='https://dovellabs.si/stella'" in header

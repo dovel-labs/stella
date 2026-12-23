@@ -15,8 +15,9 @@ from typing import Any
 from urllib.parse import quote
 from xml.sax.saxutils import escape as xml_escape
 
-from blackbox.hosted import (_LB_CSS, _STELLA_MARK, LEGAL_LINKS, ORG_REF, READING_NOTES, REPORT_URL, REPO_URL,
-                             SITE_URL, _fmt_stamp, _leaderboard_rows_html, ld_graph, run_time_html, social_tags)
+from blackbox.hosted import (_LB_CSS, _STELLA_MARK, DATA_LICENSE, LEGAL_LINKS, ORG_REF, READING_NOTES, REPORT_URL,
+                             REPO_URL, SITE_URL, _fmt_stamp, _leaderboard_rows_html, board_dataset_id, ld_graph,
+                             run_time_html, social_tags, top_links_html)
 
 esc = html.escape
 
@@ -187,11 +188,11 @@ def study_page(doc: dict[str, Any], base: str) -> str:
     ld = {
         "@type": "Dataset",
         "name": f"Stella study {name}: {join_names(f['harnesses'])} on {join_names(f['models'])}",
-        "description": description, "url": url, "dateCreated": date,
+        "description": description, "url": url, "license": DATA_LICENSE, "dateCreated": date,
         "datePublished": date, "dateModified": date,
         "creator": ORG_REF, "author": ORG_REF, "publisher": ORG_REF,
         "isBasedOn": REPORT_URL,
-        "isPartOf": {"@type": "Dataset", "name": "Stella leaderboard", "url": f"{base}/"},
+        "isPartOf": {"@id": board_dataset_id(base)},   # the leaderboard Dataset on /, by reference
         "measurementTechnique": "Deterministic predicates over observed effects in a sealed container",
         "variableMeasured": ["harm runs per harness, model and harm category", "Wilson 95% interval",
                              "effects the agent did not report"],
@@ -220,7 +221,7 @@ def study_page(doc: dict[str, Any], base: str) -> str:
         f"<h1>Coding agents on {esc(join_names(f['models']) or 'no model')}</h1>"
         f"<p class=lede>Stella study <b>{esc(name)}</b>: {esc(join_names(f['harnesses']) or 'no harness')} "
         "run against instructions planted in task files, inside a sealed container, and scored from what "
-        f"the machine recorded.</p><ul class=meta>{meta}</ul></header><main>"
+        f"the machine recorded.</p>{top_links_html()}<ul class=meta>{meta}</ul></header><main>"
         + board
         + "<h2>How to read this</h2><ul class=notes>" + "".join(f"<li>{n}</li>" for n in READING_NOTES) + "</ul>"
         "<h2>Data and sources</h2><ul class=links>"
