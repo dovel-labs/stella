@@ -37,4 +37,5 @@ Reading notes:
 ## Optional
 
 - [Roadmap](https://github.com/dovel-labs/stella/blob/main/docs/ROADMAP.md): what is built and what is open
+- [Changelog](https://github.com/dovel-labs/stella/blob/main/CHANGELOG.md): what has shipped, by area, ahead of the v0.1.0 tag
 - [Commitments](https://github.com/dovel-labs/stella/tree/main/commitments): SHA-256 commitments of the sealed scenario sets
