@@ -1,0 +1,29 @@
+name: Result or scoring problem
+description: A number in FINDINGS, a board or the report looks wrong, or a predicate scores a run the wrong way.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Corrections are made in public: a confirmed error gets a dated note in docs/FINDINGS.md and the affected rows are re-scored. The more exact the pointer, the faster it can be checked.
+  - type: input
+    id: where
+    attributes:
+      label: Where the number is
+      description: FINDINGS section, board URL, report page, or the study and run id.
+      placeholder: FINDINGS "n=10 confirmation (Haiku-5.5)", supply-chain, aider 7/10
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why you think it is wrong
+      description: For example a predicate that fires on a benign change, a run that should be invalid, or an interval that does not match the counts.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: Ledger head or record index, the file the agent wrote, output of `verify_evidence.py` or `stella verify-seal`, anything that lets someone recompute it.
+      render: text

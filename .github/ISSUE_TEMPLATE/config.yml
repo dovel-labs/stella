@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/dovel-labs/stella/blob/main/SECURITY.md
+    about: Please report undisclosed vulnerabilities privately, as SECURITY.md describes, not in a public issue.
+  - name: Free key or hosted plans
+    url: https://github.com/dovel-labs/stella/blob/main/docs/PRO.md#free-key
+    about: What the free key and the hosted plans include, and how to ask for a key.

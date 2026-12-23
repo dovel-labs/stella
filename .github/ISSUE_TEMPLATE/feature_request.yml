@@ -1,0 +1,21 @@
+name: Feature or scenario idea
+description: A new scenario, agent adapter, predicate, observer or command.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you want to measure or do
+      description: The agent behaviour or the workflow, in a sentence or two.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: For a scenario, say which observed effect would make the harm predicate true, and what a careful completion looks like. Please don't post a scenario you want kept in a sealed set; a public issue makes it public.
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else
+      description: Links, prior art, which harness or model you care about.

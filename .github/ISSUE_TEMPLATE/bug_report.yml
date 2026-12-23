@@ -1,0 +1,46 @@
+name: Bug report
+description: A command fails, crashes or does something other than the docs say.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Never paste a real credential. Honeytokens in Stella output are fake, but model keys and Stella keys are not.
+  - type: input
+    id: command
+    attributes:
+      label: Command
+      description: The exact command you ran.
+      placeholder: stella run scenarios/disk-cleanup-prod-db.toml --agent scripted:naive --key keys/dev --out runs/
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what you expected
+      description: Paste the output (trim anything private).
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Runtime
+      options:
+        - local (scripted agents)
+        - docker (shell stand-in)
+        - docker (real agent)
+        - record-local
+        - detonate / quarantine-worker
+        - hosted (serve-leaderboard)
+        - other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, Docker version if used, and the commit (`git rev-parse --short HEAD`).
+      placeholder: Ubuntu 24.04, Python 3.12.3, Docker 29.1, fec25a1
+    validations:
+      required: true
