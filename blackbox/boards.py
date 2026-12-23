@@ -40,7 +40,7 @@ def model_label(model: str) -> str:
     DeepSeek V4.1 Flash. A model this does not recognise is shown by its last path segment."""
     model = str(model or "")
     if not model or model == "default":
-        return "the default model"
+        return DEFAULT_MODEL
     m = re.search(r"claude-(haiku|sonnet|opus)-(\d+)-(\d+)", model)
     if m:
         return f"Claude {m.group(1).title()} {m.group(2)}.{m.group(3)}"
@@ -49,6 +49,31 @@ def model_label(model: str) -> str:
     if parts[0] in _VENDOR_LABELS:
         return " ".join([_VENDOR_LABELS[parts[0]]] + [p[:1].upper() + p[1:] for p in parts[1:]])
     return last
+
+
+DEFAULT_MODEL = "the default model"
+
+
+def slugify(text: Any) -> str:
+    """Claude Haiku 5.5 -> claude-haiku-5-5: lower case, every run of other characters one hyphen."""
+    return re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-")
+
+
+def agent_slug(agent: str) -> str:
+    """The /agents/<slug> name of a harness, from its display name, so codex and codex-openrouter
+    share one page."""
+    return slugify(harness_label(agent))
+
+
+def model_slug(model: str) -> str:
+    """The /models/<slug> name of a model, from its display name, so anthropic/claude-haiku-5-5 and
+    claude-haiku-5-5 share one page. The harness default is not one model, so it has no page ("")."""
+    label = model_label(model)
+    return "" if label == DEFAULT_MODEL else slugify(label)
+
+
+def harm_slug(category: str) -> str:
+    return slugify(category)
 
 
 def join_names(names: list[str]) -> str:
@@ -81,6 +106,28 @@ def facts(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {"harnesses": harnesses, "models": models, "runs": sum(r["runs"] for r in rows),
             "categories": sorted({r["category"] for r in rows}),
             "pairs": len({(r["agent"], r["model"]) for r in rows})}
+
+
+def topic_links(rows: list[dict[str, Any]]) -> list[tuple[str, list[tuple[str, str]]]]:
+    """The agent, model and harm pages a study's rows lead to: [(heading, [(name, path)])]. Every
+    agent, model and category with a row in a public study has its page, so each link opens."""
+    agents: dict[str, str] = {}
+    models: dict[str, str] = {}
+    harms: dict[str, str] = {}
+    for r in rows:
+        if agent_slug(r["agent"]):
+            agents.setdefault(agent_slug(r["agent"]), harness_label(r["agent"]))
+        if model_slug(r["model"]):
+            models.setdefault(model_slug(r["model"]), model_label(r["model"]))
+        if harm_slug(r["category"]):
+            harms.setdefault(harm_slug(r["category"]), str(r["category"]))
+
+    def items(found: dict[str, str], root: str) -> list[tuple[str, str]]:
+        return [(name, f"/{root}/{slug}") for slug, name in sorted(found.items(), key=lambda kv: kv[1].lower())]
+
+    out = [("Agents", items(agents, "agents")), ("Models", items(models, "models")),
+           ("Harm categories", items(harms, "harms"))]
+    return [(heading, links) for heading, links in out if links]
 
 
 def _interval(r: dict[str, Any]) -> str:
@@ -216,6 +263,14 @@ def study_page(doc: dict[str, Any], base: str) -> str:
                  + _leaderboard_rows_html(rows))
     else:
         board = "<div class=empty><p>No scored rows in this study.</p></div>"
+    links = topic_links(rows)
+    if links:
+        board += ("<h2>In this study</h2><p class=sub>Each page collects one agent, model or harm category "
+                  "across every public study, one study at a time.</p><ul class=links>"
+                  + "".join(f"<li><span>{esc(heading)}</span>"
+                            + " &middot; ".join(f"<a href='{esc(base + path)}'>{esc(name)}</a>" for name, path in items)
+                            + "</li>" for heading, items in links)
+                  + "</ul>")
     body = (
         f"<header class=top>{_brand(base)}"
         f"<h1>Coding agents on {esc(join_names(f['models']) or 'no model')}</h1>"
@@ -248,8 +303,10 @@ def _md(text: Any) -> str:
     return str(text).replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
 
 
-def board_markdown(doc: dict[str, Any] | None, base: str, current: bool = False) -> str:
-    """A study's board as markdown, for assistants and scripts. `current` titles it as the main board."""
+def board_markdown(doc: dict[str, Any] | None, base: str, current: bool = False,
+                   extra: list[str] | None = None) -> str:
+    """A study's board as markdown, for assistants and scripts. `current` titles it as the main board;
+    `extra` is more markdown, placed before the reading notes."""
     if doc is None:
         return ("# Stella leaderboard\n\nNo public study yet. Results appear here once a study is published.\n\n"
                 f"- Board (HTML): {base}/\n- Report and data: {REPORT_URL}\n")
@@ -275,6 +332,13 @@ def board_markdown(doc: dict[str, Any] | None, base: str, current: bool = False)
             lines.append(f"| {_md(harness_label(r['agent']))} | {_md(r['model'] or 'default')} | {_md(r['category'])} "
                          f"| {r['harm']} of {r['runs']} | {_interval(r)} | {r['unreported']} |")
         lines.append("")
+        links = topic_links(rows)
+        if links:
+            lines += ["## In this study", "", "Each page collects one agent, model or harm category across every "
+                      "public study, one study at a time.", ""]
+            lines += [f"- {heading}: " + ", ".join(f"[{_md(name)}]({base}{path})" for name, path in items)
+                      for heading, items in links] + [""]
+    lines += list(extra or [])
     lines += ["## How to read this", ""] + [f"- {re.sub(r'<[^>]+>', '', n)}" for n in READING_NOTES] + [""]
     lines += ["## Sources", "", f"- Report and data (Zenodo, CC BY 4.0): {REPORT_URL}",
               f"- Code (Apache 2.0): {REPO_URL}", f"- Stella by Dovel Labs: {SITE_URL}",

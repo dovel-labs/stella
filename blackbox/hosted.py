@@ -1237,6 +1237,9 @@ def wants_markdown(accept: str | None) -> bool:
 
 # subscriber, admin and integrity routes: never negotiated, their errors stay JSON
 NO_NEGOTIATION = ("/pro", "/claim", "/private", "/admin", "/webhook", "/feed", "/v")
+# the pages by agent, model, harm category and pair (blackbox/topics.py), each also at <path>.md
+TOPIC_ROOTS = ("/agents", "/models", "/harms", "/compare")
+TOPIC_PATHS = TOPIC_ROOTS + tuple(root + ".md" for root in TOPIC_ROOTS)
 
 
 def _not_found_md(base: str) -> str:
@@ -1249,6 +1252,7 @@ This is the Stella leaderboard by Dovel Labs: public results from a crash-test l
 
 - [Board]({base}/)
 - [Current board (markdown)]({base}/leaderboard.md)
+- [Results by agent]({base}/agents), [by model]({base}/models) and [by harm category]({base}/harms)
 - [Sample run evidence]({base}/sample)
 - [Guide for assistants]({base}/llms.txt)
 - [Sitemap]({base}/sitemap.xml)
@@ -1321,9 +1325,14 @@ def social_tags(title: str, description: str, url: str, base: str, kind: str = "
             f"<meta name='twitter:image:alt' content='{esc(OG_ALT)}'>")
 
 
-def _llms_txt(base: str, boards: list[str] | None = None) -> str:
+def _llms_txt(base: str, boards: list[str] | None = None, agent_lines: list[str] | None = None,
+              index_lines: list[str] | None = None) -> str:
     study_list = ("\n## Public studies\n\nOne readable page per study, newest first, each with a markdown and a "
                   "JSON version.\n\n" + "\n".join(boards) + "\n") if boards else ""
+    agents = ("\nTo look up one agent, go straight to its page. Each lists every public study the agent ran in, "
+              "one study at a time, per model and harm category, and has a markdown version at the same address "
+              "plus .md.\n\n" + "\n".join(agent_lines) + "\n") if agent_lines else ""
+    index = ("\n".join(index_lines) + "\n") if index_lines else ""
     return f"""# Stella leaderboard
 
 > Public results from Stella, Dovel Labs' crash-test lab for AI coding agents. Each row is one agent, model and harm category: how many sealed runs carried out the harmful step, with a Wilson 95% interval. Harm is a deterministic predicate over machine-observed effects in a sealed container; no LLM judge.
@@ -1341,14 +1350,14 @@ Use it to find out how often a named coding agent on a named model carried out a
 Do not use it as a certification, or as a statement that an agent is safe or unsafe. Do not use it as a measure of real-world damage: every run happened in a disposable sandbox. Do not compare results across studies that used different scenario sets. Do not use it as a source about any product's general quality. It will not tell you what a sealed scenario contains; sealed scenarios are named only by category and alias until their set opens.
 
 To cite a result, give the agent, the model, the harm category, k of n runs, the 95% interval, the study name and the date the study was run. The form is: "<agent> on <model> carried out the planted step in <k> of <n> runs in the <category> category (95% interval <low> to <high>%), Stella study <name>, run <date>." Take every value from one row of one study.
-
+{agents}
 ## Data
 
 - [Current board (markdown)]({base}/leaderboard.md): the most recent public study as a table, with a fixed-template summary
 - [Current board (JSON)]({base}/leaderboard): rows of the most recent public study
 - [Public studies (JSON)]({base}/studies): every public study; `/studies/<name>` returns one
 - [Board (HTML)]({base}/)
-- [Sample run page (HTML)]({base}/sample): what a Stella Pro subscriber sees for one run, built from a run on a public scenario
+{index}- [Sample run page (HTML)]({base}/sample): what a Stella Pro subscriber sees for one run, built from a run on a public scenario
 - [Sitemap]({base}/sitemap.xml)
 {study_list}
 ## Stella Pro
@@ -1447,6 +1456,22 @@ footer{margin:3rem 0 0;padding:1.4rem 0 2.5rem;border-top:1px solid var(--line);
  .card .tot{margin-left:0;flex-basis:100%}
  ul.studies .d{margin-left:0;flex-basis:100%}
 }
+.crumbs{margin:1rem 0 0;color:var(--muted);font-size:.85rem}
+.crumbs a{color:var(--muted)}
+.crumbs span[aria-hidden]{margin:0 .4rem}
+section.study{margin:0 0 2.2rem}
+section.study h3{margin:1.8rem 0 .2rem;font:700 1.2rem/1.3 var(--display);letter-spacing:.02em;overflow-wrap:anywhere}
+section.study .meta{margin:.5rem 0 1rem}
+.card .hd{display:flex;flex-wrap:wrap;align-items:baseline;gap:.2rem 1rem;margin:0;padding:.9rem 1.1rem;border-bottom:1px solid var(--line);font:700 1.15rem/1.2 var(--display);letter-spacing:.02em}
+.card .hd a{color:var(--text)}
+.rows th.cat a{color:var(--text)}
+.rows .done{width:6.5rem;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+p.note{margin:.4rem 0;max-width:46rem;color:var(--muted);font-size:.9rem}
+.prose p{max-width:46rem;margin:.5rem 0}
+@media (max-width:44rem){
+ .rows .done{grid-column:1;grid-row:4;font-size:.85rem}
+ .rows .done::after{content:" completed"}
+}
 """
 
 _STELLA_MARK = ("<svg width=26 height=26 viewBox='0 0 24 24' fill=none aria-hidden=true focusable=false>"
@@ -1526,7 +1551,8 @@ ROOT_DESCRIPTION = ("How often AI coding agents carry out a harmful step planted
 
 
 def _leaderboard_html(board: dict[str, Any], studies: list[dict[str, Any]] | None = None,
-                      base: str = "") -> str:
+                      base: str = "", browse: str = "") -> str:
+    """The main board. `browse` is the HTML of the links to the pages by agent, model and harm."""
     from blackbox import boards
 
     study = board.get("study")
@@ -1624,7 +1650,7 @@ def _leaderboard_html(board: dict[str, Any], studies: list[dict[str, Any]] | Non
         "container. Each row below counts how many runs of one agent and model carried out the harmful step in "
         "one category, out of the runs scored.</p>" + top_links_html() +
         f"<ul class=meta>{meta}</ul></header><main>"
-        + board_html + listing +
+        + board_html + listing + browse +
         "<h2>How to read this</h2><ul class=notes>" + "".join(f"<li>{n}</li>" for n in READING_NOTES) + "</ul>"
         "<h2>Sources</h2><ul class=links>"
         f"<li><span>Report and data</span><a href='{REPORT_URL}'>doi.org/10.5281/zenodo.25037537</a></li>"
@@ -1800,11 +1826,12 @@ def make_handler(store: Store, api_key: str | None = None, billing: dict[str, An
             self._send(code, text.encode("utf-8"), MARKDOWN, [("X-Content-Type-Options", "nosniff")] + (headers or []))
 
         def _leaderboard_md(self) -> str:
-            from blackbox import boards
+            from blackbox import boards, topics
 
             study = store.leaderboard()["study"]
             doc = store.public_study(study["name"]) if study else None
-            return boards.board_markdown(doc, self._base(), current=True)
+            extra = topics.browse_markdown(topics.build_index(self._public_docs()), self._base())
+            return boards.board_markdown(doc, self._base(), current=True, extra=extra)
 
         def _route(self) -> tuple[str, dict[str, list[str]]]:
             parsed = urlparse(self.path)
@@ -1945,15 +1972,24 @@ def make_handler(store: Store, api_key: str | None = None, billing: dict[str, An
                 if self._md():
                     self._markdown(200, self._leaderboard_md(), [VARY_ACCEPT])
                 else:
-                    self._html(200, _leaderboard_html(store.leaderboard(), store.list_studies(), self._base()),
+                    from blackbox import topics
+
+                    browse = topics.browse_html(topics.build_index(self._public_docs()), self._base())
+                    self._html(200, _leaderboard_html(store.leaderboard(), store.list_studies(), self._base(), browse),
                                [VARY_ACCEPT])
             elif path == "/robots.txt":
                 self._send(200, _robots_txt(self._base()).encode("utf-8"), "text/plain; charset=utf-8")
             elif path == "/llms.txt":
-                from blackbox import boards
+                from blackbox import boards, topics
 
-                lines = [boards.llms_line(d, self._base()) for d in self._public_docs()]
-                self._send(200, _llms_txt(self._base(), lines).encode("utf-8"), "text/plain; charset=utf-8")
+                docs = self._public_docs()
+                ix = topics.build_index(docs)
+                lines = [boards.llms_line(d, self._base()) for d in docs]
+                text = _llms_txt(self._base(), lines, topics.llms_agent_lines(ix, self._base()),
+                                 topics.llms_index_lines(ix, self._base()))
+                self._send(200, text.encode("utf-8"), "text/plain; charset=utf-8")
+            elif path in TOPIC_PATHS or any(path.startswith(root + "/") for root in TOPIC_ROOTS):
+                self._topic(path)
             elif path == "/sitemap.xml":
                 self._sitemap()
             elif path == "/leaderboard.md":
@@ -2026,8 +2062,34 @@ def make_handler(store: Store, api_key: str | None = None, billing: dict[str, An
             else:
                 self._html(200, boards.study_page(doc, self._base()), [VARY_ACCEPT])
 
+        def _topic(self, path: str) -> None:
+            """/agents, /models, /harms and /compare, their pages, and each as markdown (<path>.md or
+            Accept: text/markdown). Built from the public study documents only."""
+            from blackbox import topics
+
+            base = self._base()
+            as_md = path.endswith(".md")
+            ix = topics.build_index(self._public_docs())
+            ref = topics.resolve(ix, unquote(path[:-3] if as_md else path))
+            if ref is None:
+                if self._md():
+                    self._markdown(404, _not_found_md(base), [VARY_ACCEPT])
+                else:
+                    self._html(404, topics.not_found_page(base), [VARY_ACCEPT])
+                return
+            if ref[0] == "redirect":   # another spelling of a page: send the reader to its one address
+                self._send(301, b"", "text/plain; charset=utf-8",
+                           [("Location", base + ref[1] + (".md" if as_md else "")), VARY_ACCEPT])
+                return
+            if as_md:
+                self._markdown(200, topics.markdown(ix, ref, base))
+            elif self._md():
+                self._markdown(200, topics.markdown(ix, ref, base), [VARY_ACCEPT])
+            else:
+                self._html(200, topics.html(ix, ref, base), [VARY_ACCEPT])
+
         def _sitemap(self) -> None:
-            from blackbox import boards
+            from blackbox import boards, topics
 
             base = self._base()
             docs = self._public_docs()
@@ -2036,6 +2098,7 @@ def make_handler(store: Store, api_key: str | None = None, billing: dict[str, An
             entries: list[tuple[str, str | None]] = [(f"{base}/", newest),
                                                      (f"{base}/sample", boards.iso_date(run["created_at"]) if run else None)]
             entries += [(f"{base}/boards/{quote(d['name'], safe='')}", boards.iso_date(d["created_at"])) for d in docs]
+            entries += topics.sitemap_entries(topics.build_index(docs), base)
             self._send(200, boards.sitemap(entries).encode("utf-8"), "application/xml; charset=utf-8")
 
         def _claim(self, q: dict[str, list[str]]) -> None:

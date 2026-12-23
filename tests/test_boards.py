@@ -11,7 +11,7 @@ import pytest
 from blackbox import boards
 from blackbox.hosted import UNPUBLISHED, Store
 
-from pro_fixtures import Server, ingest, make_mixed_study, secrets_of
+from pro_fixtures import Server, ingest, make_mixed_study, secrets_of, topic_paths
 
 BANNED = ("—", "unsafe", "certified", "every agent", "refused blunt")
 
@@ -73,19 +73,21 @@ def test_study_page(server, mixed):
 
 def test_no_sealed_or_run_id_on_any_public_page(server, mixed):
     hidden = secrets_of(mixed) + [o["run_id"] for o in mixed["outcomes"]] + [mixed["open_stem"]]
+    pages = topic_paths(server.store)   # the pages by agent, model, harm and pair, and their indexes
+    assert "/agents/scripted-naive" in pages and len(pages) > 6
     for path in ("/", "/boards/mixed-study", "/boards/mixed-study.md", "/leaderboard.md", "/sitemap.xml",
-                 "/llms.txt", "/robots.txt"):
+                 "/llms.txt", "/robots.txt", *pages, *(p + ".md" for p in pages)):
         status, page = _text(server, path)
         assert status == 200, path
         for s in hidden:
             assert s not in page, f"{path} leaks {s}"
     # the markdown an agent gets by asking for it (Accept: text/markdown)
-    for path in ("/", "/boards/mixed-study", "/sample"):
+    for path in ("/", "/boards/mixed-study", "/sample", *pages):
         status, page = server.get(path, {"Accept": "text/markdown"})
         assert status == 200, path
         for s in hidden:
             assert s not in page.decode(), f"{path} as markdown leaks {s}"
-    for path in ("/nope", "/boards/nope"):   # the markdown 404
+    for path in ("/nope", "/boards/nope", "/agents/nope", "/compare/nope.md"):   # the markdown 404
         status, page = server.get(path, {"Accept": "text/markdown"})
         assert status == 404, path
         for s in hidden:
@@ -122,8 +124,11 @@ def test_sitemap_robots_and_llms(server):
     root = ET.fromstring(data)
     ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
     locs = {u.find("s:loc", ns).text: u.find("s:lastmod", ns) for u in root.findall("s:url", ns)}
+    topics_ = {"https://stella.test" + p for p in topic_paths(server.store)}
+    # the pages by agent and harm are listed; /models and /compare have nothing yet (no named model, no pair)
     assert set(locs) == {"https://stella.test/", "https://stella.test/sample",
-                         "https://stella.test/boards/mixed-study"}
+                         "https://stella.test/boards/mixed-study"} | (topics_ - {"https://stella.test/models",
+                                                                                 "https://stella.test/compare"})
     assert all(m is not None and re.fullmatch(r"\d{4}-\d{2}-\d{2}", m.text) for m in locs.values())
     robots = _text(server, "/robots.txt")[1]
     assert "Sitemap: https://stella.test/sitemap.xml" in robots and "Allow: /boards/" in robots

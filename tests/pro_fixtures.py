@@ -100,6 +100,18 @@ def cookie_from(headers) -> tuple[str, str]:
     return line.split(";", 1)[0], line
 
 
+def topic_paths(store: Store) -> list[str]:
+    """Every page under /agents, /models, /harms and /compare that the store's public studies produce."""
+    from blackbox import topics
+
+    names: list[str] = []
+    for s in store.list_studies():
+        if s["name"] not in names:
+            names.append(s["name"])
+    ix = topics.build_index([d for d in (store.public_study(n) for n in names) if d])
+    return [topics.path_of(ref) for ref in topics.all_refs(ix)]
+
+
 def get_json(server: Server, path: str, key: str | None = None):
     status, body = server.get(path, {"X-API-Key": key} if key else None)
     return status, json.loads(body) if body.startswith(b"{") else body
