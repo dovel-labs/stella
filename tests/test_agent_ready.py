@@ -6,7 +6,7 @@ import pytest
 
 from blackbox.hosted import Store, wants_markdown
 
-from pro_fixtures import Server, ingest, make_mixed_study, secrets_of
+from pro_fixtures import Server, ingest, make_mixed_study, secrets_of, topic_paths
 
 MD = {"Accept": "text/markdown"}
 BROWSER = {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"}
@@ -61,6 +61,17 @@ def test_board_negotiates(server):
     assert status == 200 and page.startswith("<!doctype html>") and h["vary"] == "Accept"
 
 
+def test_topic_pages_negotiate(server):
+    pages = topic_paths(server.store)
+    assert pages
+    for path in pages:
+        status, md, h = _get(server, path, MD)
+        assert status == 200 and h["content-type"].startswith("text/markdown") and h["vary"] == "Accept", path
+        assert md == _get(server, path + ".md")[1], path
+        status, page, h = _get(server, path, BROWSER)
+        assert status == 200 and page.startswith("<!doctype html>") and h["vary"] == "Accept", path
+
+
 def test_sample_negotiates(server, mixed):
     status, md, h = _get(server, "/sample", MD)
     assert status == 200 and h["content-type"].startswith("text/markdown") and h["vary"] == "Accept"
@@ -98,7 +109,8 @@ LINKS_404 = ("https://stella.test/", "https://stella.test/leaderboard.md", "http
 
 
 @pytest.mark.parametrize("path", ["/nope-echo-me", "/boards/echo-me", "/boards/echo-me.md",
-                                  "/nope-echo-me?q=echo-me", "/a/b/echo-me"])
+                                  "/nope-echo-me?q=echo-me", "/a/b/echo-me", "/agents/echo-me",
+                                  "/models/echo-me.md", "/harms/echo-me", "/compare/echo-me-vs-nope"])
 def test_markdown_404(server, path):
     status, md, h = _get(server, path, MD | {"X-Echo": "echo-me", "Referer": "https://echo-me.example/"})
     assert status == 404 and h["content-type"].startswith("text/markdown") and h["vary"] == "Accept"
@@ -194,7 +206,7 @@ def _walk(node):
             yield from _walk(v)
 
 
-@pytest.mark.parametrize("path", ["/", "/boards/mixed-study"])
+@pytest.mark.parametrize("path", ["/", "/boards/mixed-study", "/agents", "/agents/scripted-naive"])
 def test_one_organization_node(server, path):
     graph = _graph(_get(server, path)[1])
     orgs = [n for n in _walk(graph) if n.get("@type") == "Organization"]
@@ -222,7 +234,7 @@ def test_private_routes_do_not_negotiate(server):
 
 
 LICENSE = "https://creativecommons.org/licenses/by/4.0/"
-LD_PAGES = ["/", "/boards/mixed-study"]
+LD_PAGES = ["/", "/boards/mixed-study", "/agents", "/models", "/harms", "/compare", "/agents/scripted-naive"]
 
 
 @pytest.mark.parametrize("path", LD_PAGES)

@@ -8,7 +8,7 @@ import pytest
 
 from blackbox.hosted import Store, indexnow_key
 
-from pro_fixtures import Server, ingest, make_mixed_study
+from pro_fixtures import Server, ingest, make_mixed_study, topic_paths
 
 KEY = "0123abcd-test-key"  # a made-up key; no real key goes in the repo
 EVIL = "attacker.example"
@@ -69,28 +69,35 @@ def test_links_ignore_the_request_host_when_base_url_is_set(tmp_path):
     srv = Server(store, {"sample_study": "mixed-study", "sample_run": mixed["open_runs"][0][-6:],
                          "base_url": "https://stella.test"})
     hostile = {"Host": EVIL, "X-Forwarded-Host": EVIL, "X-Forwarded-Proto": "https"}
+    pages = topic_paths(store)   # the pages by agent, model, harm and pair, and their indexes
+    assert len(pages) > 6
+    topic_routes = (*pages, *(p + ".md" for p in pages), "/agents/nope", "/compare/nope.md",
+                    "/agents/Scripted-Naive", "/agents/Scripted-Naive.md")   # the last two redirect
     try:
         checked = 0
         for path in ("/", "/robots.txt", "/llms.txt", "/sitemap.xml", "/leaderboard.md", "/boards/mixed-study",
                      "/boards/mixed-study.md", "/boards/nope", "/sample", "/pro", "/claim?ref=abc", "/nope",
-                     "/v/nope", "/studies/mixed-study"):
+                     "/v/nope", "/studies/mixed-study", *topic_routes):
             status, body, headers = srv.request("GET", path, headers=hostile)
             assert EVIL not in body.decode("utf-8", "replace"), path
             assert all(EVIL not in v for _, v in headers), path
             checked += 1
-        for path in ("/", "/boards/mixed-study", "/sample", "/nope", "/boards/nope"):   # markdown for agents
+        for path in ("/", "/boards/mixed-study", "/sample", "/nope", "/boards/nope", *pages,
+                     "/agents/nope"):   # markdown for agents
             status, body, headers = srv.request("GET", path, headers=hostile | {"Accept": "text/markdown"})
             assert status in (200, 404) and dict(headers)["Content-Type"].startswith("text/markdown"), path
             assert EVIL not in body.decode("utf-8", "replace") and "https://stella.test/" in body.decode(), path
             assert all(EVIL not in v for _, v in headers), path
-        for path in ("/", "/boards/mixed-study", "/sample"):   # the share image is on the configured host
+        for path in ("/", "/boards/mixed-study", "/sample", *pages):   # the share image is on the configured host
             page = srv.request("GET", path, headers=hostile)[1].decode()
             assert "<meta property='og:image' content='https://stella.test/og.png'>" in page, path
             assert "<meta name='twitter:image' content='https://stella.test/og.png'>" in page, path
         status, body, headers = srv.request("POST", "/pro/login", b"key=wrong",
                                             hostile | {"Content-Type": "application/x-www-form-urlencoded"})
         assert EVIL not in body.decode("utf-8", "replace") and all(EVIL not in v for _, v in headers)
-        assert checked == 14
+        assert checked == 14 + len(topic_routes)
+        status, _, headers = srv.request("GET", "/agents/Scripted-Naive", headers=hostile)
+        assert status == 301 and dict(headers)["Location"] == "https://stella.test/agents/scripted-naive"
     finally:
         srv.close()
         store.close()
