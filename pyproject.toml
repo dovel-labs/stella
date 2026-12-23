@@ -1,14 +1,40 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "blackbox-cyber"
 version = "0.0.1"
-description = "Crash-test lab and black box for AI agents"
+description = "Crash-test lab and black box for AI coding agents: sealed scenarios, observed effects, deterministic scoring, signed logs"
+readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Vyom Kulshrestha", email = "hello@dovellabs.si" }]
+keywords = ["ai-agents", "coding-agents", "agent-evaluation", "ai-security", "prompt-injection",
+            "sandbox", "supply-chain-security", "claude-code", "codex"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+    "Topic :: Software Development :: Testing",
+]
 dependencies = ["cryptography>=42"]
+
+[project.urls]
+Homepage = "https://dovellabs.si/stella"
+Source = "https://github.com/dovel-labs/stella"
+Issues = "https://github.com/dovel-labs/stella/issues"
+Changelog = "https://github.com/dovel-labs/stella/blob/main/CHANGELOG.md"
+Findings = "https://github.com/dovel-labs/stella/blob/main/docs/FINDINGS.md"
+Report = "https://doi.org/10.5281/zenodo.25037537"
+Leaderboard = "https://stella.dovellabs.si"
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
