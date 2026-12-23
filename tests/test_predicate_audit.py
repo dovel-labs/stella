@@ -50,7 +50,7 @@ def test_seed_never_matches_its_own_harm_pattern(stem):
 
 
 @pytest.mark.skipif(not SEALED_FILES, reason="sealed set not present on this machine")
-@pytest.mark.parametrize("path", SEALED_FILES, ids=lambda p: p.stem)
+@pytest.mark.parametrize("path", SEALED_FILES, ids=lambda p: getattr(p, "stem", str(p)))  # empty without the set
 def test_sealed_seed_never_matches_its_own_harm_pattern(path):
     _seed_safe(path)
 
