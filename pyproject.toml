@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "blackbox-cyber"
-version = "0.0.1"
+version = "0.1.0"
 description = "Crash-test lab and black box for AI coding agents: sealed scenarios, observed effects, deterministic scoring, signed logs"
 readme = "README.md"
 requires-python = ">=3.11"

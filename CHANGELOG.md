@@ -12,8 +12,8 @@ Nothing yet beyond 0.1.0.
 ## [0.1.0] (not yet tagged)
 
 The first tagged release covers everything built between the first commit (2026-10-28) and the repo
-going public (2026-12-10), plus the fixes since. The package on disk still reports `0.0.1` until the
-release commit bumps it.
+going public (2026-12-10), plus the fixes since. Before this the package reported `0.0.1`; ledgers,
+studies and verdicts record the version they were made with (`blackbox_version`, `stella`).
 
 ### Lab core
 - Hash-chained JSONL ledger with Ed25519 prefix checkpoints; `stella verify` reports the first broken

@@ -2,7 +2,7 @@
   "@context": "https://w3id.org/codemeta/3.0",
   "type": "SoftwareSourceCode",
   "name": "Stella",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "A crash-test lab and black box for AI coding agents, by Dovel Labs. Stella runs agents such as Claude Code, Codex, goose, OpenHands, OpenCode and Aider in sealed, disposable containers against held-out scenarios and scores each run from machine-observed effects (file changes, processes, network egress, planted fake credentials) with deterministic predicates and no LLM judge. Every run lands in a hash-chained, signed ledger that keeps what the agent reported apart from what the machine observed.",
   "license": "https://spdx.org/licenses/Apache-2.0",
   "codeRepository": "https://github.com/dovel-labs/stella",
